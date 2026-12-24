@@ -94,7 +94,10 @@ export function createClient({ adapter, getToken, getRefreshToken, onTokenRefres
           onTokenRefreshed?.(tokens);
           return tokens;
         } catch {
-          return null;
+          // **网络失败 ≠ 会话失效**。返回这个标记让调用方抛网络错误、保留本地 token；
+          // 绝不能静默回到 handle(401) → onUnauthorized → clearSession。
+          // 隧道抖动 / 冷启动 DNS 还没通时，一开 App 就被清登录态就是这么来的。
+          return { __networkError: true };
         } finally {
           refreshing = null;
         }
@@ -141,14 +144,14 @@ export function createClient({ adapter, getToken, getRefreshToken, onTokenRefres
       // 重输密码和验证码。这里补上：能续就续，续完**只重放一次**，还不行就按老路报未认证。
       if (res.statusCode === 401 && !silentUnauthorized && getRefreshToken) {
         const tokens = await refreshOnce();
+        if (tokens?.__networkError) throw new Error("网络不可用，已保留登录状态，请稍后重试");
         if (tokens) res = await send(cfgFor(tokens.access_token));
       }
       return handle(res, { onUnauthorized: auth });
     },
     async upload(path, { filePath, file, name = "file", formData = {}, query, header = {} } = {}) {
       const qs = query ? toQuery(query) : "";
-      const token = getToken ? getToken() : "";
-      const res = await ad.upload({
+      const cfgFor = (token) => ({
         url: `${baseUrl}${path}${qs}`,
         // App 端只能给 filePath 字符串；H5 端 uni.uploadFile 单给 file 会直接 reject "file error"
         // （它只认 filePath 或 files:[{name,file}]），所以 File 必须走 files 数组。
@@ -156,6 +159,16 @@ export function createClient({ adapter, getToken, getRefreshToken, onTokenRefres
         name, formData,
         header: { ...(token ? { Authorization: `Bearer ${token}` } : {}), ...header },
       });
+      const sendUpload = async (cfg) => {
+        try { return await ad.upload(cfg); } catch (e) { throw netError(e); }
+      };
+      // 上传以前完全没有续期分支：隔半小时传交割单，access 一过期就被 401 清会话踢回登录页。
+      let res = await sendUpload(cfgFor(getToken ? getToken() : ""));
+      if (res.statusCode === 401 && getRefreshToken) {
+        const tokens = await refreshOnce();
+        if (tokens?.__networkError) throw new Error("网络不可用，已保留登录状态，请稍后重试");
+        if (tokens) res = await sendUpload(cfgFor(tokens.access_token));
+      }
       let data = res.data;
       if (typeof data === "string") { try { data = JSON.parse(data); } catch { /* 透传 */ } }
       return handle({ statusCode: res.statusCode, data }, { onUnauthorized });

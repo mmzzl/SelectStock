@@ -218,6 +218,11 @@ def _inject_down(down_score, meta=None, up_score=0.30):
 
 
 def test_hold_conviction_is_complement_of_downside():
+    """2026-11-03 用户拍板定稿：可信度 = 对当前动作的支持度（hold=1−P）。
+
+    「下跌到成本−10%的概率只有 3%」⇒「持有可信度 97%」。600272 的动作翻转跳变
+    不改数字，由文案（事件原值 + 分歧提示）说破。
+    """
     _inject_down(0.25)                    # 档 rate 0.228 → P(跌破)=22.8%
     out = conviction.evaluate(ROW, action="hold")
     assert out["conviction_pct"] == 77.2  # 100 − 22.8
@@ -225,6 +230,14 @@ def test_hold_conviction_is_complement_of_downside():
     assert "持有可信度" in out["conviction_text"]
     assert "22.8" in out["conviction_text"]         # 事件原值必须露出来，不能只给补
     assert "不崩" in out["conviction_text"] and "会赚" in out["conviction_text"]
+
+
+def test_hold_conviction_is_low_when_model_fights_the_rule():
+    """规则判 hold 但模型跌破概率 80% ⇒ 支持度只有 20%，且分歧提示必须出现。"""
+    _inject_down(0.90)                    # 档 rate → P(跌破)=80% 左右
+    out = conviction.evaluate(ROW, action="hold")
+    assert out["conviction_pct"] < 50
+    assert "分歧" in out["conviction_text"]
 
 
 def test_sell_conviction_is_downside_itself():

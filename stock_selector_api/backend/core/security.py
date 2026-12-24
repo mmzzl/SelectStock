@@ -7,22 +7,35 @@
 
 import secrets
 from datetime import datetime, timedelta, timezone
+from functools import lru_cache
 
 import jwt
-from pwdlib import PasswordHash
 
 from config import settings
 
-password_hash = PasswordHash.recommended()
+
+@lru_cache(maxsize=1)
+def _password_hash():
+    """按需加载 pwdlib，别放在模块顶层。
+
+    2026-11-11：本模块除了密码哈希，还是 `scripts/alert_pusher.resolve_webhook()`
+    解密通知渠道密钥的入口。影子账号盯盘由 supervisor 以 root 启动，而 pwdlib 只装在
+    应用用户的 ~/.local user site 里，root 的 sys.path 找不到它。顶层 import 会让
+    「读一个 webhook 配置」直接抛 ModuleNotFoundError，钉钉推送被 try/except 吞掉，
+    全天一条消息都发不出去。加解密函数本来就是函数内 import 风格，密码哈希照此办理。
+    """
+    from pwdlib import PasswordHash
+
+    return PasswordHash.recommended()
 
 
 def hash_password(plain: str) -> str:
-    return password_hash.hash(plain)
+    return _password_hash().hash(plain)
 
 
 def verify_password(plain: str, hashed: str) -> bool:
     try:
-        return password_hash.verify(plain, hashed)
+        return _password_hash().verify(plain, hashed)
     except Exception:
         return False
 

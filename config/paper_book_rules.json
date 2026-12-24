@@ -1,0 +1,804 @@
+{
+  "_title": "影子账号（纸面交易 / SelectStock）现行交易规则 —— 唯一真源",
+  "_authority": "改口径必须先改本文件，再按 sync_checklist 同步其余位置，最后跑 pytest tests/test_paper_book_rules.py。禁止只改代码默认值、调度段名、注释或历史日志里的数字。",
+  "_no_fallback": "scripts/paper_book.py 的默认参数从本文件读取；本文件缺失、损坏或 status 不是 ACTIVE 时程序直接报错退出，绝不静默回退到 2026-11-03 的旧口径（-8% / 无止盈）。",
+  "version": "2026-11-12",
+  "effective_from": "2026-11-09",
+  "status": "ACTIVE",
+  "decided_by": "用户 2026-11-09 22:55 / 23:15 澄清 / 2026-11-10 21:20 修正买入定价基准 / 2026-11-12 05:10 纠正集合竞价成交口径",
+  "user_words": "止损是5%，最多持仓10天，然后只要比成本高就卖，具体卖多少，根据实际盯盘来进行决定，只要价格达到就算成交。今天先按涨停卖出",
+  "clarification_2026_11_09_23_15": {
+    "user_words": "「具体卖多少」我按「成交价」理解了，这个不对。盯盘的时候，要进行计算呀，你要猜当前价格能到多少，而不是看到什么价格就卖呀",
+    "correct_meaning": "「具体卖多少」= 卖多少**股**（分批减仓），不是成交价。盘中必须先估算「当前这笔上涨还能走到哪个价位」（日内目标价 ceiling），再看现价在 [保本价, ceiling] 里已兑现多少（progress），据此决定卖出股数；刚启动少卖、接近目标价多卖、涨停封板（今日到顶）全清。",
+    "wrong_meaning_superseded": "22:55 实现里「按成交价理解 / 默认全仓卖出」是误解，已作废，不得据此回改。",
+    "still_valid": [
+      "止损 -5%",
+      "最多持仓 10 个交易日",
+      "只要比成本高（含卖出费用的保本价）就可以开始卖",
+      "价格达到即成交，不判封板/排队/成交量",
+      "2026-11-09 002811 按涨停 22.59 卖出 1200 股（封板 => progress=1 => 全清，新模型结论一致，账本不回改）"
+    ]
+  },
+  "clarification_2026_11_10_21_20": {
+    "user_words": "601188 待明日开盘盯价 信号日 2026-11-10 挂单价 4.11 = 昨收 4.19 × (1-2.0%) 这个是不是错了呀，是不是应该用今天的价格4.61进行计算呀",
+    "correct_meaning": "对，用户是对的。委托单是给「信号日的下一个交易日」用的，那一天的昨收 = **信号日收盘价**。挂单价 = 信号日收盘 × (1 + buy_dip)。信号日前一交易日收盘（4.19）只用于计算当日涨幅，绝不参与定价。601188 正确挂单价 = 4.61 × 0.98 = 4.52；旧值 4.11 甚至低于次日跌停参考价 4.15，物理上不可能成交。",
+    "why_it_was_wrong": "nextday_order.py 把「signal_day 的前一交易日收盘」当成了「盯盘日的昨收」，整体错位一个交易日。榜单票多为涨停/大涨股，错位一天误差最大。2026-11-05 的 605577 已吃过一次亏：11-04 收 15.73，11-05 却挂 14.01（基于 11-03 的 14.30），当日最低 15.00 本可成交。当时脚本注释已写对「正确价 15.73×0.98=15.42」，但只修了日历定位，没修基准日。",
+    "also_fixed": "target.json 的 prev_close 语义同为「盯盘日昨收」（watcher 用它算挂单价和涨停价），必须与 price_base_close 一致；旧值 4.19 会把次日涨停价误算成 4.60（真实约 5.07），导致误判封板。"
+  },
+  "clarification_2026_11_10_22_40": {
+    "user_words": "现在好几个盯盘，影子账号有个盯盘，本身就有一个盯盘，我们是不是只用影子账号的盯盘就可以了呀。影子账号的盯盘，只盯选出来的股票，可以不用盯全市场了。按照交易逻辑，推送交易策略",
+    "user_decision": "影子账号本来就是模拟实盘，那么有交易的策略的时候，本身就可以推送一份到钉钉上。而且之前的那个系统盯盘没啥用",
+    "correct_meaning": "保留影子账号盯盘作为唯一盘中盯盘，范围维持单票串行（当日委托单 1 只 + 当前持仓 1 只），不扩大、不改成全市场；按交易逻辑把策略与成交事件推到钉钉 ding_ops；主盯盘 4 个常驻进程本次一起停用。",
+    "fact_check": "影子账号盯盘原本就只请求单票腾讯快照，从不拉全市场；约 360 只的全市场盯盘是 quote-service / intraday-engine / alert-pusher / link-watchdog 四个常驻进程，与影子账号零耦合。用户想要的「不用盯全市场」无需改盯盘内核，只需停这条链路。",
+    "still_valid": [
+      "account.max_positions = 1",
+      "account.buy_only_when_flat = true",
+      "17:50 出单 / 18:10 结算的盘后调度链",
+      "全部买入 / 出场 / 费用 / 分批减仓数值"
+    ],
+    "what_changed": [
+      "新增 watch_scope 段",
+      "新增 notification 段",
+      "新增 scripts/paper_notify.py 并在 3 个脚本挂调用",
+      "停用 4 个主盯盘常驻进程（autostart=false，配置保留可回滚）"
+    ]
+  },
+  "clarification_2026_11_10_22_45": {
+    "user_words": "盯盘的时候，应该可以多盯几个吧，本来每天选出的股票都没有几只",
+    "correct_meaning": "扩大的是**观察/推送范围**，不是下单范围。榜单是 300 只池打分、名单默认前 30，腾讯快照一批可取 60 只，多盯几只几乎零成本；取榜单前 observe_top_n 只（默认 10）连同委托单与持仓一起盯，按同一套低吸/涨停逻辑推 watch_signal。",
+    "why": "此前把「只盯选出来的股票」理解成「只盯那 1 只委托单」，过窄。用户点明每天选出的票本来就没几只，没必要只盯一只。",
+    "still_valid": [
+      "只有榜单第 1 名会成交记账",
+      "account.max_positions = 1",
+      "buy_only_when_flat = true"
+    ]
+  },
+  "clarification_2026_11_10_23_01": {
+    "user_words": "顺便把持仓的股票也一起盯吧",
+    "correct_meaning": "持仓票明确列入观察池，并在交易时段每天推一条 holding_status（现价/保本价/浮盈/止损线/剩余持有天数），即使未触发减仓也有状态；原有的 exit_plan 盘中减仓决策继续保留。",
+    "why": "原实现里持仓票只在 run_sell_round() 内部算减仓且只 print 到日志，用户看不到；补一条每日状态才算「一起盯」。"
+  },
+  "clarification_2026_11_12_05_10": {
+    "user_words": "9:15 本身也可以挂单，如果出价比较高，会按开盘价成交，这个规则你应该知道吧",
+    "correct_meaning": "**9:15 挂限价单完全合法**：9:15-9:20 可挂可撤、9:20-9:25 可挂不可撤，9:25 交易所统一撮合产生开盘价，所有能成交的委托都按同一个开盘价成交。买单限价 >= 开盘价 ⇒ 以开盘价成交（拿到更优价，不按自己更高的限价成交）；限价 < 开盘价 ⇒ 不成交，委托继续有效进入 9:30 连续竞价。2026-11-11 601188 挂 4.52、开盘 4.31 ⇒ 9:25 必然成交，成交价 4.31。",
+    "why_it_matters": "先前把 09:15:13 那笔说成「9:15 不能成交 / 集合竞价价是不可成交的虚价」不严谨：9:15 可以挂单，错的是**在 9:25 开盘价产生之前，把集合竞价过程中随时可变的瞬时虚拟撮合价（当日恰为跌停试单 4.15）当成最终成交价写进账本**，且没有等成交量与 open 字段出现。相应地，先前建议的「>=09:30 才判成交」也作废——那会漏掉 9:25 开盘价成交这个合法情形。",
+    "evidence": "2026-11-11 601188 真实日线：开 4.31 / 高 4.61 / 低 4.20 / 收 4.29，跌停价 4.15；data/stock_kline/601188.parquet 与 data/market_snapshot/2026-11-11.parquet 一致。旧账本 09:15:13 buy @4.15 / 6800 股 / cost_basis 4.1521 已按 4.31 / 6600 股 / 4.3122 回填。",
+    "still_valid": [
+      "止损 -5%",
+      "最多持仓 10 个交易日",
+      "保本价触发分批减仓 25/50/75/100%",
+      "价格达到即成交、涨停价照卖",
+      "挂单价 = 信号日收盘 × (1 - 2%)",
+      "watch_scope.quote_freshness 快照日期闸"
+    ],
+    "what_changed": [
+      "新增 execution 段（集合竞价挂单 / 开盘价撮合 / 快照有效性 / T+1 / 不成交处置）",
+      "新增 scripts/paper_execution.py 纯函数并接入 paper_watcher.py",
+      "买入当日不再产生减仓决策（A 股 T+1）",
+      "回填 2026-11-11 账本、复盘与出场计划"
+    ]
+  },
+  "supersedes": [
+    {
+      "version": "2026-11-03",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "止损 -8%",
+        "无止盈（浮盈/涨停都不卖）",
+        "持有满 10 个交易日收盘卖"
+      ],
+      "why_invalid": "2026-11-09 22:55 用户改口径后作废。历史日志、回填流水、旧注释里仍能看到 -8%，那些是历史记录，不得据此把现行规则改回去。"
+    },
+    {
+      "version": "2026-11-09 22:55 实现（部分）",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "「具体卖多少」按成交价理解",
+        "只要有浮盈就默认全仓卖出",
+        "看到盯盘价就卖"
+      ],
+      "why_invalid": "23:15 用户明确否定：要盘中计算目标价并分批减仓，不能见价就卖。仅这一部分作废；同一次改的止损 -5% / 10 日 / 保本价触发 / 价格达到即成交继续有效。"
+    },
+    {
+      "version": "2026-11-03 ~ 2026-11-10 买入定价实现（BUG）",
+      "status": "SUPERSEDED / 已修复",
+      "rules": [
+        "挂单价 = 信号日前一交易日收盘 × (1-2%)",
+        "target.json.prev_close 写信号日前收",
+        "委托单注释「挂单价=前收×1.095」"
+      ],
+      "why_invalid": "2026-11-10 用户指出 601188 的 4.11 算错。委托单给下一交易日使用，其昨收必须是信号日收盘价。历史委托单里的 4.11 / 14.01 / 8.81 / 19.96 都是错误基准的产物，是历史记录，不得据此把定价改回去。"
+    },
+    {
+      "version": "2026-11-10 之前：主盯盘作为盘中策略推送来源",
+      "status": "SUPERSEDED / 已停用",
+      "rules": [
+        "quote-service + intraday-engine 盯约 360 只（app.db 选股命中 + 持仓）",
+        "alert-pusher 把 rt:decisions 的 20 种技术信号攒批推到钉钉",
+        "link-watchdog 盯 Redis 链路心跳"
+      ],
+      "why_invalid": "用户 2026-11-10 22:40 明确「之前的那个系统盯盘没啥用」。这套信号与影子账号的单票串行交易逻辑无关，且影子账号盯盘从不消费 rt:* / intraday_decisions。4 个常驻进程 autostart 改 false 停用；策略推送改由 scripts/paper_notify.py 按 notification.events 全事件直发。"
+    },
+    {
+      "version": "2026-11-11 07:35 之前：拿到腾讯快照就直接做交易/推送判定，不校验 quote_time 日期",
+      "status": "SUPERSEDED / 已作废",
+      "rules": [
+        "run_round() 只判 q 是否为 None / price<=0，不判快照是哪一天的",
+        "run_watch_round() 对 quotes 里每一只直接判涨停封板 / 回落到低吸价并推 watch_signal",
+        "fetch_quote() 把上一交易日收盘快照当成当日实时价返回"
+      ],
+      "why_invalid": "2026-11-11 07:30 盘前干跑实证：腾讯在开盘前回吐上一交易日收盘快照，11-10 观察池多只票是涨停封板（asks 为空）。09:15 第一轮若照单全收，会把 601188 误判「涨停封板买不进」而 mark_done 废掉当日委托单，并推 7 条昨天的假信号（按天幂等当天无法纠正）。现行口径见 watch_scope.quote_freshness：只有 quote_time 日期 == 盯盘日的快照才参与任何判定，其余整轮跳过。"
+    },
+    {
+      "version": "2026-11-12 05:10 之前：集合竞价瞬时价直接当成交价 / 买入当天就盯减仓",
+      "status": "SUPERSEDED / 已作废",
+      "rules": [
+        "run_round() 09:15 第一轮就用 q['price'] 判成交，fill_px = min(现价, 挂单价)",
+        "把 09:15:13 的 4.15（当日跌停价、集合竞价虚拟撮合价）写成 601188 的 entry",
+        "买入当日 09:18 / 09:19 / 09:34 就计算并推送分批减仓决策",
+        "「修复方案：>=09:30 才判成交」这一条建议本身也作废"
+      ],
+      "why_invalid": "用户 2026-11-12 05:10 指出「9:15 本身也可以挂单，如果出价比较高，会按开盘价成交」。9:15 挂单合法，9:25 统一撮合按开盘价成交；4.15 只是可撤单的瞬时虚拟价，9:25 真实开盘 4.31，全天最低 4.20，4.15 从未成交。且 A 股 T+1，买入当日不能卖出。现行口径见 execution 段；历史账本已按 4.31 回填，旧的 4.15 只留在备份里。"
+    },
+    {
+      "version": "2026-11-12 05:45 之前：盘中只算决策、18:10 按日线结算是唯一落账点",
+      "status": "SUPERSEDED / 已作废",
+      "rules": [
+        "run_sell_round() 只写 exit_plans/<date>.json 并推 exit_plan（只算不记账）",
+        "18:10 plan_exit() 用当日 low/high 判止损/止盈，按收盘或盯盘价落账",
+        "stop_fill = min(当日收盘, 买入价 × (1 + stop_pct))"
+      ],
+      "why_invalid": "用户 2026-11-12 05:45 明确选择「改盘中即时成交即推」。盘中触价就落账并立刻推送，18:10 结算退化为幂等复核与到期/异常兜底，否则会重复卖。新口径见 execution.intraday_fill；历史账本里 11-11 及之前按日线结算的流水不回改。"
+    },
+    {
+      "version": "2026-11-12 09 sizing（目标价坍缩全清）",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "left<=0 时 ceiling=现价、progress=1 → 命中末档 100% 全清",
+        "刚过保本价就全清（002727 +0.15% 案例）"
+      ],
+      "why_invalid": "用户 2026-11-27 明确：坍缩意味着一个目标都没达成（既没到 -5% 止损、也没涨到真实目标价），应继续持有，由 10 日上限兜底。非封板/非冲高回落的 left<=0 不再触发卖出。"
+    },
+    {
+      "version": "2026-11-12 卖出日空仓口径",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "卖出清仓当日即为空仓日，不再买入任何票",
+        "只买榜单第 1 名，其余观察票绝不成交"
+      ],
+      "why_invalid": "用户 2026-11-27：交易次数太少、卖出日浪费一天；改为卖出后从观察池按排名接续买入第一只触发低吸的票。仍保持单票串行 / T+1 / 只低吸不追高 / 当日最多买 1 只。"
+    },
+    {
+      "version": "2026-11-12 05:45 ~ 2026-12-02 21:11 止损触价即按现价全清",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "现价 <= 止损线 ⇒ 按触发当轮实时现价立刻全清（不挂单、不等反弹）",
+        "603358 2026-12-02 10:39 @18.96 那笔按现价砸在日内最低"
+      ],
+      "why_invalid": "用户 2026-12-02 21:11 指出：竞价交易里现价常是杀跌瞬间的最低一档（该笔 18.96 = 当时日内最低，均价 19.38），按现价砸等于主动卖最差价。改为挂『现价×1.005』限价单等反弹、14:57 未成交按现价兜底；新口径见 execution.intraday_fill.stop_limit。历史流水不回改。"
+    },
+    {
+      "version": "2026-11-10 ~ 2026-12-16 固定价挂单 / 卖出单点触价成交",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "买入挂单价写死 = 信号日收盘 ×(1-2%)，强势股不回落到 -2% 就永远买不进",
+        "卖出只有单点目标价、触价按现价成交，没有主动挂单、分档、撤单与重挂机制",
+        "挂单价/撤单时机不随实时价格与当日分时变化"
+      ],
+      "why_invalid": "用户 2026-12-16 明确要改用『根据实时价格+已有条件估算的一组概率区间』决定挂在哪、挂多少、什么时候撤，且不是随机猜。新口径见 range_pricing：分钟分时 + 历史 5m 分布估今日高低点 P10~P90，保守分位选价，15 分钟超时/价格明显移动撤旧挂新，卖出分档挂高点+兜底。历史账本、委托单、当日及之前的成交不回改；止损挂单口径不变。"
+    }
+  ],
+  "account": {
+    "capital": 25000.0,
+    "currency": "CNY",
+    "mode": "paper / 模拟盘",
+    "max_positions": 1,
+    "buy_only_when_flat": true,
+    "note": "单票串行：最多同时持 1 只，按整手 100 股买满。【2026-11-28 补充】卖出清仓后，当日可从观察池接续买入 1 只（见 entry.reentry_after_sell），仍受单票串行与 T+1 约束；同一自然日最多买 1 只。"
+  },
+  "watch_scope": {
+    "_authority": "盯盘范围也归本文件管；不许在代码或 supervisor 参数里另写一份「盯哪些票」。",
+    "module": "scripts/paper_watcher.py",
+    "mode": "ranking_watchlist_plus_order",
+    "observe_top_n": 10,
+    "observe_top_n_note": "用户 2026-11-10 22:45「盯盘的时候，应该可以多盯几个吧，本来每天选出的股票都没有几只」。榜单是 300 只池打分、名单默认前 30，腾讯快照一批可取 60 只，所以取前 10 只做观察几乎零成本；想改只改这一个数字，别在代码里写死。",
+    "max_codes_per_round": 12,
+    "codes": [
+      "榜单前 observe_top_n 只（nextday_order.py 17:50 写进 target.json 的 watch_list，只观察不买）",
+      "data/paper_book/target.json 当日委托单的 1 只（榜单第 1 名，唯一可下单的票）",
+      "data/paper_book/state.json 当前持仓的 1 只（盘中减仓监控）"
+    ],
+    "quote_source": "stock_selector.quote.tencent.fetch(codes) 批量快照（BATCH=60，上述去重后最多 12 只，一次请求即可）；买入/减仓判定仍各取自己那一只，不串味",
+    "quote_freshness": {
+      "_authority": "行情快照必须是盯盘当日的；这句口径只在真源里写一份，代码从 active_rules() 读，不许硬编码日期字段或另设默认值。",
+      "enabled": true,
+      "field": "quote_time",
+      "format": "YYYYMMDDHHMMSS",
+      "require_same_day": true,
+      "on_stale": "skip_round",
+      "on_stale_note": "整轮跳过观察池 / 减仓 / 买入判定，不推任何信号、不写任何决策、不算取价失败（因此不会误触发 watcher_unhealthy）；等快照翻到当日再恢复。",
+      "why": "2026-11-11 07:30 盘前实测：腾讯 qt.gtimg.cn 在开盘前回吐的是上一交易日收盘快照（601188 quote_time=20261110161448, price=4.61=涨停, asks=[]）。11-10 是普涨，观察池多只票涨停封板。若 09:15 第一轮不校验日期：run_round() 会把 601188 判成「涨停封板买不进」→ mark_done() 把今日委托单直接废掉；run_watch_round() 会推 7 条昨天的假「涨停封板」信号，且按天幂等当天锁死无法纠正。",
+      "evidence": "scripts/paper_watcher.py 的 quote_is_fresh() 纯函数；tests/test_paper_watcher_quote_freshness.py；2026-11-11 07:30 真实取价干跑"
+    },
+    "full_market": false,
+    "not_full_market": "不拉全市场快照、不连 Redis、不读 rt:* / intraday_decisions、不遍历股票代码表；这些都是另一条已停用的链路的事",
+    "include_holding": true,
+    "holding_note": "用户 2026-11-10 23:01「顺便把持仓的股票也一起盯吧」：持仓票本来就在减仓监控里，现在明确纳入观察池并新增每日 holding_status 推送；未达保本价、没有减仓决策时也有一份策略状态，不是只有减仓才出声。",
+    "buy_rule_unchanged": true,
+    "buy_rule_note": "**扩大的是观察范围，不是下单范围**：account.max_positions=1 / buy_only_when_flat=true 不变，仍只有榜单第 1 名的委托单会成交记账；观察票只按同一套低吸/涨停逻辑算「若按这套策略今天会怎样」并推 watch_signal，绝不写账本。",
+    "note": "用户 2026-11-10 22:40 确认「之前的那个系统盯盘没啥用」，故停用主盯盘 4 个常驻进程；22:45 补充「可以多盯几个」，于是把观察池从 2 只扩到榜单前 10 只 + 委托单 + 持仓。",
+    "disabled_programs": [
+      "selectstock-quote-service",
+      "selectstock-intraday-engine",
+      "selectstock-alert-pusher",
+      "selectstock-link-watchdog"
+    ],
+    "must_keep": [
+      "selectstock-paper-watcher（唯一盘中盯盘）",
+      "selectstock-scheduler（20 个盘后调度任务）",
+      "selectstock-plugin-qlib（8003 榜单，17:50 出单要用）",
+      "selectstock-api（www.luro.uno 控制台只读 5 个 JSON）",
+      "config/inputs.conf 的 15:10 K线 / 15:30 快照 / 15:55 universe / 17:15 qlib bin / 17:50 出单 / 18:10 结算"
+    ],
+    "why_must_keep": "A 的委托单、结算落账、收盘快照补算、榜单都来自盘后链；停掉 scheduler 或 8003 插件，唯一保留的盯盘会直接断供。"
+  },
+  "notification": {
+    "_authority": "渠道、事件白名单、降噪与失败策略以本文件为真源；代码不硬编码 channel / webhook / 间隔。",
+    "enabled": true,
+    "module": "scripts/paper_notify.py（纯渲染 + 幂等 + 发送）",
+    "channel": "dingtalk",
+    "channel_key": "ding_ops",
+    "channel_source": "stock_selector_api/backend/conf/notify_channels.json（管理页面配置，密钥 AES-GCM 密文）",
+    "sender": "复用 scripts/alert_pusher.py 的 resolve_webhook() 与 send()，不复制第二份 webhook / 加签逻辑",
+    "why": "影子账号是模拟实盘：有交易策略、成交、减仓决策、结算时推一份到钉钉，便于按实盘节奏复核。主盯盘那套约 360 只票的盘中信号摘要对用户无用，已随主盯盘一起停用。",
+    "events": {
+      "order_created": true,
+      "buy_filled": true,
+      "buy_give_up": true,
+      "order_cancelled": true,
+      "exit_plan": true,
+      "settled": true,
+      "watcher_unhealthy": true,
+      "watch_signal": true,
+      "holding_status": true,
+      "fill_correction": true,
+      "exit_plan_preview": true,
+      "exit_filled": true,
+      "entry_plan_preview": true,
+      "book_drift_alert": true
+    },
+    "event_notes": {
+      "order_created": "17:50 nextday_order.py 出明日委托单：代码 / 挂单价 / 股数 / 定价基准日 / 观察池只数",
+      "buy_filled": "盘中限价成交：成交价 / 股数 / 费用 / 持仓",
+      "buy_give_up": "涨停封板买不进或现金不足一手，记错过",
+      "order_cancelled": "14:57 未触及挂单价，收盘撤单不追高",
+      "exit_plan": "盘中减仓决策：日内目标价 ceiling / 已兑现 progress / 本次应卖股数。**2026-11-12 05:45 起正常路径不再单独推**（触价即落账并推 exit_filled）；仅在 execution.intraday_fill.enabled=false 的排障模式下推",
+      "settled": "18:10 结算**兜底补算**时才推（watcher 挂了 / 第 10 个交易日到期收盘全清）：止损 / 止盈 / 到期卖出、盈亏、剩余仓位；盘中成交已即时推 exit_filled，本事件不重复",
+      "watcher_unhealthy": "连续取价失败达阈值：停掉 link_watchdog 后由本链路自检兜底，每天最多一条",
+      "watch_signal": "观察池（榜单前 observe_top_n 只）按同一套低吸/涨停逻辑算：回落到低吸价或涨停封板时推一条「按这套策略今天会怎样」，每票每天只推一次，明确标注影子账号单票串行未买",
+      "holding_status": "持仓票每日一条策略状态：现价 / 买入价 / 保本价 / 浮盈 / 止损线 / 持有与剩余天数；即使未达保本价也要推，不能只等减仓决策才出声",
+      "fill_correction": "历史成交数据回填/纠错时补发的人工更正消息：同时列出旧值与新值、错因与账本已同步的文件，明确标注「非当日新成交」；按天幂等，不覆盖原 buy_filled 记录。用于 2026-11-11 601188 @4.15 幽灵成交改为 9:25 开盘价 4.31 的更正",
+      "exit_plan_preview": "盘前 09:00 推当日出场计划：止损线 / 保本价 / 分批阶梯预演价 / 涨停 / 到期；明确是静态剧本，盘中目标价会实时重算",
+      "exit_filled": "盘中触价即时落账后立刻推：成交价 / 卖出股数 / 触发原因（止损 / 分批止盈 / 到期）/ 本笔盈亏 / 剩余仓位 / 现金",
+      "entry_plan_preview": "盘前 09:00 与 exit_plan_preview 一起推：今日委托单 + 观察池排名前 N 的低吸价，以及「若今日卖出，按排名第一只触及低吸的候选接上」的预案；只预演不落账。",
+      "book_drift_alert": "账本一致性自检发现漂移时推：book.jsonl 现金重放与 state.json.cash 不符 / 有持仓却无对应买入流水 / 委托单基准自洽失败；每天最多一条，失败不阻断交易。"
+    },
+    "dedupe": {
+      "state_dir": "data/paper_book/notify_state",
+      "file": "<date>.json",
+      "key": "event + dedupe_key（代码 + 日期；减仓事件另带累计比例，阶梯升级才是一条新决策）",
+      "only_write_on_success": true,
+      "note": "同一事件同一 key 当天只推一次；发送失败不写状态，下轮可重试。消息可丢，决策已落盘。"
+    },
+    "health": {
+      "max_consecutive_quote_failures": 12,
+      "note": "按 --poll 5 约 1 分钟连续取不到价就推 watcher_unhealthy；supervisor 的 autorestart 仍负责把崩掉的进程拉起"
+    },
+    "failure_policy": "推送全程 try/except，绝不抛异常中断交易判定或落账；渠道缺失 / 解密失败 / 网络失败只写日志",
+    "not_notify_service": "不要走 backend/services/notify_service.emit()：notify_policies.json 为空且 is_on=false，会静默不发（news_service.py 已踩过这个坑）"
+  },
+  "execution": {
+    "_authority": "挂单 / 撮合 / 不成交处置 / T+1 的口径只在本段写一份；scripts/paper_execution.py 是纯函数实现，paper_watcher.py 只取数与落盘。禁止在代码里另写时段常量或默认值。",
+    "module": "scripts/paper_execution.py",
+    "auction": {
+      "place_order_from": "09:15",
+      "no_fill_before": "09:25",
+      "session": "9:15-9:20 可挂可撤；9:20-9:25 可挂不可撤；9:25 交易所统一撮合产生开盘价，所有能成交的委托按同一个开盘价成交；9:30 进入连续竞价，未成交的限价单继续有效。",
+      "matched_price": "open",
+      "fill_rule": "限价买单价格 >= 开盘价 ⇒ 以开盘价成交（拿到更优价，不按自己更高的限价成交，更不按集合竞价过程中的瞬时虚拟价成交）；限价 < 开盘价 ⇒ 不成交，委托继续有效，盘中回落到限价才成交。",
+      "why": "用户 2026-11-12 05:10 明确「9:15 本身也可以挂单，如果出价比较高，会按开盘价成交」。9:15 挂单合法，错的是在 9:25 开盘价产生前把 09:15:13 的瞬时虚拟撮合价 4.15 当最终成交价；『>=09:30 才判成交』同样错误，会漏掉 9:25 的开盘价成交。"
+    },
+    "quote_validity": {
+      "require_volume_gt_zero": true,
+      "require_price_in_low_high": true,
+      "require_within_limit_range": true,
+      "note": "判成交前必须：当日快照（watch_scope.quote_freshness）、已过 9:25、有成交量、现价落在 [low, high] 与 [limit_down, limit_up] 内。集合竞价中可撤单的瞬时价、停牌回吐、低于跌停的占位价一律不算成交价。"
+    },
+    "t_plus_1": {
+      "enabled": true,
+      "no_sell_on_buy_day": true,
+      "sell_watch_from": "next_trading_day",
+      "note": "A 股 T+1：买入当日不可卖出。watcher 的 run_sell_round() / exit_plan 从次一交易日起才计算；买入当日只推 holding_status 状态，不产生减仓决策。18:10 --settle 的 plan_exit() 用 sub.iloc[1:] 跳过买入日，已天然符合。"
+    },
+    "no_fill_actions": {
+      "auction_pending": "9:15-9:25 委托已登记，等开盘价；不判成交、不废单、不推假信号",
+      "limit_up_sealed": "涨停封板买不进 → give_up 记错过，不追高",
+      "suspended_or_invalid_quote": "停牌 / 无成交量 / 价格越界 → 不写账本，继续等有效快照",
+      "not_touched_by_close": "14:57 仍未触及挂单价 → 撤单，记「未触及」，写收盘复盘，不追高",
+      "limit_down_sealed_sell": "跌停封板卖不出 → 记未成交，不虚构卖出"
+    },
+    "intraday_fill": {
+      "_authority": "卖出成交时机只在本段写一份；watcher 与 18:10 结算都必须读本段，不许各自判断。",
+      "enabled": true,
+      "module": "scripts/paper_exit_fill.py（共享落账纯函数）+ scripts/paper_watcher.py run_sell_round()",
+      "mode": "stop_limit_then_fallback",
+      "fill_timing": "盘中触及止损线或分批阶梯价即落账（watcher 每轮取价后），不再等 18:10 按日线结算",
+      "fill_price": "止损：按 stop_limit 挂单价成交（现价>=挂单价按更优现价），14:57 未成交按现价兜底；分批止盈/到期：触发当轮实时现价，钳在 [跌停, 涨停]",
+      "stop": {
+        "trigger": "现价 <= entry × (1 + exit.stop_pct)",
+        "action": "剩余持仓一次全清，优先级高于分批止盈；按 stop_limit 挂单，不是按现价立即砸",
+        "note": "低开跳空穿透止损线时按挂单价挂出，等反弹或 14:57 兜底，不再按更差的实时价成交"
+      },
+      "ladder": "build_exit_plan 算出 sell_qty > 0 即刻落账；同一累计比例靠 state.holding.sold_qty 天然幂等（已卖够则 sell_qty=0）",
+      "settle_role": "18:10 --settle 退化为幂等复核 + 到期/异常兜底：当天已有该票 sell 流水就跳过，绝不重复卖",
+      "expiry": "第 10 个持有交易日收盘全清仍由结算兜底执行（时间止损本来就是收盘价成交）",
+      "notify": "每次落账立刻推 exit_filled（成交价 / 股数 / 原因 / 盈亏 / 剩余仓位）；settled 只在结算兜底落账时推",
+      "why": "用户 2026-11-12 05:45 选择「盘中即时成交即推」；2026-12-02 21:11 修正止损执行方式：挂高价限价单 + 尾盘兜底。",
+      "supersedes": "旧口径『盘中只算决策不记账、18:10 按日线 low/high 判定并落账』已作废；旧止损『触价即按现价全清』2026-12-02 起作废（见 stop_limit.supersedes）。",
+      "stop_limit": {
+        "_authority": "止损挂单价与兜底口径只在本段写一份； paper_exit_fill.py 纯函数 + paper_watcher.py 状态机实现。",
+        "enabled": true,
+        "lift_pct": 0.005,
+        "order_price": "触发现价 × (1 + lift_pct)。挂单价只在触发当轮算一次并写入 state.stop_limit_order，后续轮次不重算（挂出去的价不随行情漂移）。",
+        "fill_rule": "挂单后每轮取价：现价 >= 挂单价 ⇒ 按现价成交（比挂单价更优，符合连续竞价限价卖单撮合）；挂单当轮若现价已高于挂单价则立即成交。",
+        "fallback_time": "14:57",
+        "fallback_rule": "到 14:57 仍未触及挂单价 ⇒ 按当轮现价全清兜底，保证当日出场；不跨日持仓。",
+        "cancel_on": "该票当日已有 sell 流水（含盘中成交或兜底）⇒ 挂单自动失效，绝不重复卖。",
+        "note": "用户 2026-12-02 21:11 指出：12-01 买入的 603358 在 12-02 10:39 现价 18.96 正好是当时日内最低（均价 19.38），按现价砸出去等于卖在恐慌低点；竞价交易应挂比现价高的限价单，等反弹成交、尾盘兜底。",
+        "why_not_market": "现价成交在快速杀跌时恰好成交在最差一档；挂高价单牺牲一点成交确定性换执行价，尾盘兜底保证不会跨日裸奔。",
+        "supersedes": "旧口径『现价 <= 止损线 ⇒ 按触发当轮实时现价立刻全清』仅作废止损场景；分批止盈触价仍按原实时现价成交（不受本段影响）。"
+      }
+    },
+    "evidence": "2026-11-11 601188：挂 4.52、开盘 4.31、全天最低 4.20、跌停价 4.15、收 4.29；旧账本 @4.15 已按 4.31 回填（data/stock_kline/601188.parquet、data/market_snapshot/2026-11-11.parquet）。"
+  },
+  "entry": {
+    "timing": "T+1 09:15 挂限价单 / 09:25 集合竞价按开盘价成交 / 盘中回落触及限价成交（paper_watcher.py 常驻盯价）",
+    "module": "scripts/paper_order_pricing.py（纯函数定价，参数全读本文件）",
+    "generated_by": "scripts/nextday_order.py（17:50 调度，落 nextday_order.json + target.json）",
+    "price_base": "signal_day_close",
+    "price_base_definition": "挂单价基准 = 信号日（榜单日）收盘价，也就是盯盘日的昨收。公式 limit_price = round(signal_day_close × (1 + buy_dip), 2)。",
+    "price_base_effective_from": "2026-11-10",
+    "not_price_base": "信号日的前一交易日收盘价（prev_close）只用于计算当日涨幅 chg_pct 与审计，禁止拿来算挂单价。",
+    "buy_dip": -0.02,
+    "buy_dip_note": "盘中限价低吸：比盯盘日昨收低 2% 才接，价格达到即算成交，没到就收盘撤单不追高。原为 os.environ PAPER_BUY_DIP 硬编码，2026-11-10 起统一读本文件。**成交价按 execution.auction 取 9:25 开盘价（限价高于开盘价时）或盘中真实成交价，禁止用集合竞价过程中的瞬时虚拟价**。",
+    "limit_down_pct": 0.1,
+    "validation": [
+      "limit_price / signal_day_close 必须 ≈ 1 + buy_dip（容差 0.6%），否则判定为基准错位并拒绝出单",
+      "limit_price 不得低于 signal_day_close × (1 - limit_down_pct)（次日跌停参考价），否则不可能成交"
+    ],
+    "watch_prev_close": "target.json 的 prev_close 必须等于信号日收盘价；watcher 用它重算挂单价并估算涨停价",
+    "limit_up_veto": true,
+    "note": "一字涨停（开盘 ≥ 昨收×1.098）买不进，记错过；挂单价达到即算成交，成交时段 / 取价 / 不成交处置统一见 execution 段。数量按挂单价（成交价上限）与可用现金整手估算，watcher 实际成交时按真实成交价与实时现金重算。",
+    "reentry_after_sell": {
+      "_authority": "卖出当日接续买入的口径只在本段写一份；scripts/paper_reentry.py 是纯函数实现，paper_watcher.py 只取数与落盘。",
+      "enabled": true,
+      "module": "scripts/paper_reentry.py（纯函数选票）+ scripts/paper_watcher.py 主循环接续",
+      "trigger": "当日已有卖出成交且当前空仓，且当自然日尚未买入任何票",
+      "candidate_pool": "target.json 的 watch_list（榜单前 observe_top_n 只，17:50 已按排名写好各自低吸价）",
+      "pick_rule": "按 rank 从高到低，跳过刚卖出票 / 已标记 done 的委托票 / 涨停封板 / 快照不新鲜，取第一只现价（或卖一价）已触及自身低吸价的候选",
+      "price_base": "候选沿用 watch_list.limit_price（= 信号日收盘×(1+buy_dip)），与当日委托单同一套定价，不另算、不追高",
+      "max_buys_per_day": 1,
+      "exclude": [
+        "当日刚卖出的票（避免卖完当天买回自己）",
+        "当日已成交买入过的票",
+        "涨停封板买不进",
+        "快照不新鲜（沿用 watch_scope.quote_freshness）"
+      ],
+      "fill": "走 execution.auction / quote_validity 同一套撮合：9:25 按开盘价或盘中触及限价成交，绝不取瞬时虚拟价；接续买入当日仍不可卖（execution.t_plus_1）",
+      "notify": "接续成交照常推 buy_filled，note 标注「卖出后接续买入」；盘前另推 entry_plan_preview 说明若卖出将接哪只",
+      "why": "用户 2026-11-27：卖出日空仓浪费一天；榜单前列当天都在观察池盯着，卖出后从里面接第一只触发低吸的票，提高资金周转；不改变单票串行与只低吸不追高的核心口径。",
+      "supersedes": "旧口径「卖出当日即空仓日、不再买入任何票」——11-23 之外每个卖出日都白丢一天"
+    }
+  },
+  "exit": {
+    "_t_plus_1": "出场盯盘从买入次一交易日起（execution.t_plus_1），买入当日只推状态不算减仓；18:10 plan_exit() 的 sub.iloc[1:] 已跳过买入日，不要在结算层再写第二份口径。",
+    "priority": [
+      "止损",
+      "止盈",
+      "到期"
+    ],
+    "stop_pct": -0.05,
+    "max_hold_trading_days": 10,
+    "take_profit": {
+      "enabled": true,
+      "reason_label": "止盈",
+      "trigger": "盘中现价 >= 保本价（有浮盈 = 可以开始卖，不等于卖光）",
+      "breakeven_formula": "cost_basis / (1 - SIDE_COST - STAMP_TAX)",
+      "price_source_priority": [
+        "盘中实时快照 stock_selector.quote.tencent.fetch(code)",
+        "data/paper_book/intraday/<date>.json : last / sell_price",
+        "data/market_snapshot/<date>.parquet 收盘快照",
+        "当日收盘价 close"
+      ],
+      "price_clamp": "[保本价, 当日最高价 high]",
+      "fill_rule": "只要价格达到就算成交；不判封板 / 排队 / 成交量，涨停价也照成交",
+      "note": "「比成本高」按含卖出费用的保本价判定，保证卖出后真的不亏。卖多少股由 exit.sizing 在盘中算出，不是看到价格就全卖。"
+    },
+    "sizing": {
+      "_what": "「具体卖多少」= 分批减仓的股数。盘中先猜目标价 ceiling，再按已兑现进度 progress 决定累计应卖比例，价格达到即成交。",
+      "enabled": true,
+      "module": "scripts/paper_exit_planner.py",
+      "computed_when": "盘中每轮 watcher 实时计算（写 data/paper_book/exit_plans/<date>.json 的 exit_plan，只算不记账；独立文件是因为 intraday/<date>.json 会在 14:57 被买入复盘整体覆盖）；18:10 结算读取执行，缺失时用收盘快照按同一函数补算",
+      "formula": [
+        "floor = cost_basis / (1 - 卖出费率)",
+        "涨停封板 => ceiling = limit_up（今天到顶，progress=1，全清，不赌隔日连板）",
+        "未封板 => ceiling = min(limit_up, price × (1 + (近N日平均振幅 - 今日已走振幅) × 剩余时间比例 × 强度因子))",
+        "强度因子 = 量比 × 主动买占比 × 均价线 × 冲高回落折扣，钳在 [factor_min, factor_max]",
+        "progress = (price - floor) / (ceiling - floor)",
+        "target_cum_ratio = ladder(progress)；本次卖 = round_lot_down(orig_qty × cum - 已卖数量)",
+        "止损 -5% / 第 10 个交易日到期：无视分批进度，一次全清",
+        "【2026-11-27 补充】剩余振幅用尽(left<=0)、未封板、且非冲高回落(fading=false) => ceiling 坍缩到现价，视为「目标价未达成」=> 本轮不产生卖出决策、继续持有，由 10 日上限与止损兜底；绝不因分母趋零把 progress 误判成 1 而全清"
+      ],
+      "amp_lookback": 20,
+      "default_amp_pct": 8.0,
+      "session_minutes": 240,
+      "min_time_left": 0.15,
+      "sealed_full_exit": true,
+      "lot": 100,
+      "strength": {
+        "vol_ratio_neutral": 1.0,
+        "vol_ratio_cap": 2.0,
+        "below_avg_mult": 0.7,
+        "pullback_cut": 0.35,
+        "fade_mult": 0.45,
+        "factor_min": 0.2,
+        "factor_max": 1.6
+      },
+      "ladder": [
+        {
+          "max_progress": 0.25,
+          "cum_ratio": 0.25,
+          "label": "刚过保本，上面还有空间 → 先落袋 1/4"
+        },
+        {
+          "max_progress": 0.5,
+          "cum_ratio": 0.5,
+          "label": "走到一半 → 累计卖 1/2"
+        },
+        {
+          "max_progress": 0.8,
+          "cum_ratio": 0.75,
+          "label": "接近目标价 → 累计卖 3/4"
+        },
+        {
+          "max_progress": 1.01,
+          "cum_ratio": 1.0,
+          "label": "到顶 / 封板 / 冲不动 → 全清"
+        }
+      ],
+      "note": "这是日内目标价，不预测隔日连板；要赌连板须用户明确改口径。剩余仓位继续持有并逐日重算，止损与 10 日上限始终兜底。 【2026-11-27】振幅用尽且非冲高回落时目标价坍缩，按 collapse_hold 继续持有，不把 progress=1 当达成目标。",
+      "collapse_hold": {
+        "enabled": true,
+        "trigger": "left <= 0 且非封板 且 fading=false（目标价坍缩到现价）",
+        "action": "本轮不卖（build_exit_plan 返回 None），继续持有",
+        "why": "2026-11-27 002727：当日振幅 4.117% > 近20日均幅 3.561%，left=0 → ceiling=现价13.36 → progress 被算成 1 → 刚过保本就全清（+0.15%）。用户明确：既没到止损 -5%、也没上涨到真实目标价，就不该卖，继续持有（最多 10 交易日）。",
+        "supersedes": "旧行为：left<=0 时 ceiling=price、progress=1 → ladder 末档全清"
+      }
+    },
+    "stop_fill": "min(当日收盘, 买入价 × (1 + stop_pct))",
+    "expiry_fill": "当日收盘价",
+    "same_bar_priority_note": "同一根 K 线里止损优先（日线还原不出盘中先后，保守按先亏算）；卖出当日即为空仓日。",
+    "_intraday_fill": "2026-11-12 05:45 起：止损 / 分批止盈改为盘中触价即落账（execution.intraday_fill），exit.stop_fill / expiry_fill 的日线口径只作为 18:10 兜底补算；plan_exit() 不再作为唯一成交点。价格达到即成交、涨停价照卖仍然有效。"
+  },
+  "cost": {
+    "commission_pct": 0.0005,
+    "stamp_tax_pct": 0.0005,
+    "transfer_fee_pct": 1e-05,
+    "buy_total_pct": 0.00051,
+    "sell_total_pct": 0.001,
+    "note": "佣金双边 0.05%，沪市过户费双边 0.001%，卖出印花税 0.05%；保本价已含卖出费用。买入费用 = commission + transfer_fee。"
+  },
+  "settlement": {
+    "cron": "18:10",
+    "command": "scripts/paper_book.py --settle --stop -0.05 --hold 10",
+    "note": "等 18:00 的 K 线 parquet 写完再判出场。调度器启动时一次性加载 config/inputs.conf，改段名后需 sudo supervisorctl restart selectstock-scheduler；但脚本默认值已取自本文件，不重启行为也正确。"
+  },
+  "do_not_regress_from": [
+    "data/paper_book/book.jsonl：2026-11-09 之前的 80 笔为旧口径回填，--report 是混合口径，不能用来判定策略达标",
+    "README.md §灾难线 / stock_selector/docs/qlib* / scripts_archive/：-8% 是回测研究或归档参数，与影子账出场规则无关",
+    ".workbuddy/memory/2026-11-04.md 第 17 行、2026-11-03.md：记录的是 11-03 旧口径，历史日志，已作废",
+    "任何写有「止损 -8%」「无止盈」「浮盈不卖」的旧注释或旧对话结论",
+    "22:55 那次回复与当时的代码/文档里「具体卖多少按成交价理解」「默认全仓卖出」：23:15 已被用户否定，不得据此把分批减仓改回全仓",
+    "watched_sell_price() 只是「按哪个价成交」的取价函数，不是「卖多少股」的答案；别把两者混为一谈",
+    "scripts/nextday_order.py 旧 docstring「无条件买入 / 挂前收×1.095」与 config/inputs.conf 旧注释「挂单价=前收×1.095」：11-03 12:07 的旧口径，早已被「低吸 -2%」取代",
+    "nextday_order.py 2026-11-05 那段注释里「按日历定位到 signal_day 的前一个交易日再取那一格」：修日历定位是对的，但不能据此推断「挂单价就该用信号日前收」，正确基准是信号日收盘（注释自己写的 15.73×0.98=15.42 才是标准答案）",
+    "历史 nextday_order.json / target.json / intraday 复盘里的挂单价 4.11、14.01、8.81、19.96：错误基准的产物，历史记录，不得据此回改",
+    "scripts/alert_pusher.py 的「盘中信号 N 条」钉钉摘要：那是主盯盘约 360 只票的技术信号，不是影子账号的交易策略；2026-11-10 起主盯盘已停用，别把它的模板或 rt:decisions 当推送来源复原",
+    "backend/services/notify_service.emit()：notify_policies.json 为空且 notify_policy.json is_on=false，走它会静默不发；影子账号推送必须复用 alert_pusher.resolve_webhook()/send() 直发",
+    "deploy/selectstock-{quote-service,intraday-engine,alert-pusher,link-watchdog}.conf 的 autostart=true：已作废，现行是 false；但 selectstock-scheduler / selectstock-plugin-qlib / selectstock-api 必须保持 true",
+    "scripts/paper_watcher.py 旧版 run_round()/run_watch_round()「拿到 q 就判」的写法：2026-11-11 07:35 已作废。腾讯盘前会回吐上一交易日收盘快照（quote_time=20261110161448），不校验日期会误废当日委托单并推假信号；现行必须经 quote_is_fresh() 闸门",
+    "data/paper_book/book.jsonl 与 state.json 里 2026-11-11 601188 的旧值 4.15 / 6800 股 / 4.1521 / 现金 291.01：4.15 是集合竞价瞬时虚拟价，2026-11-12 已按开盘价 4.31 回填为 6600 股 / 4.3122 / 现金 64.897；旧值只在 backup_20261112_0510 里保留",
+    "data/paper_book/intraday/2026-11-11.json 旧内容「收盘未触及，撤单」与 data/paper_book/exit_plans/2026-11-11.json 旧的三条减仓决策：前者是被覆盖的错误复盘，后者基于错误成本且违反 T+1，均已作废",
+    "2026-11-12 05:05 那句「>=09:30 才判成交」的修复建议：会漏掉 9:25 集合竞价按开盘价成交的合法情形，已作废；正确口径是 9:15 挂单、9:25 后按 open 判成交",
+    "paper_book.py 旧注释「18:10 结算是当天最终落账」与 paper_watcher.py 旧 run_sell_round() 文档字符串「只写决策不记账」：2026-11-12 05:45 起已作废，别据此把成交改回收盘后",
+    "「卖出只过 quote_is_fresh 就能落账」：2026-11-12 09:15:20 601188 就是这么把 3.86（跌停价/集合竞价虚拟价，当日 low 4.14 从未成交）写成「止损全清」的。卖出与买入一样必须过 execution.quote_is_tradable（9:15-9:25 不判成交、有成交量、价格在 [low,high] 与涨跌停内），贴跌停价一律不卖；测试见 tests/test_paper_sell_quote_gate.py",
+    "data/paper_book/book.jsonl 里 2026-11-12 09:15:20 那条 601188「止损 3.86 / realized -3010」：已标 voided，别当成真实亏损去算净值或回改后续流水；同日按阶梯回填的四档止盈 4.37/4.43/4.49/4.54 才是当日真实结果",
+    "data/paper_book/state.json 旧现金 ¥8,039.536 与「空仓」：那是 11-19 买入 001389 后持仓被 601133 覆盖的假空仓，不是真实亏损；已按 11-20 止损回填为 ¥31,416.136，不得据此把补记的 sell 删掉或回改",
+    "11-20 权益曲线「跌超 50%」的说法：是现金扣了 ¥24,645 但 001389 市值从 holding 消失造成的假象；补记止损后当日权益约 ¥31,393（现金 ¥24,617 + 601133 市值 ¥6,776），不是 -75%",
+    "002727 2026-11-27 13:31 那笔 +0.15% 全清：left=0 导致 ceiling=现价、progress=1 的坍缩误判；现行 left<=0 且非封板/非fade 应继续持有（exit.sizing.collapse_hold），不得回改",
+    "「卖出当日空仓、只买榜单第1名」旧口径：2026-11-27 卖出 002727 后因委托单就是持仓票、低吸价 12.99 未触及而空仓一天；现行 entry.reentry_after_sell 要求从观察池按排名接续买入，不得回退",
+    "2026-12-02 603358 止损 @18.96（realized -1558.44）：旧『触价即按现价全清』的产物，当时现价正好是日内最低、低于均价 2.17%，已作废，不得据此把挂单口径改回按现价砸",
+    "run_sell_round 旧写法『stop 命中立即 execute_sell(price=现价)』：2026-12-02 起作废，止损必须先登记挂单再按挂单价/兜底成交；分批止盈仍按现价"
+  ],
+  "sync_checklist": [
+    "config/paper_book_rules.json（本文件，唯一真源）",
+    "scripts/paper_book.py（文件头说明、active_rules()/build_parser() 默认值、plan_exit() 实现、--settle 部分卖出）",
+    "scripts/paper_exit_planner.py（目标价预测 + 阶梯减仓，参数全部读本文件）",
+    "scripts/paper_order_pricing.py（委托单定价纯函数：挂单价基准 = 信号日收盘）",
+    "scripts/nextday_order.py（调用上面的定价函数，写 nextday_order.json 与 target.json）",
+    "scripts/paper_watcher.py（盘中算 exit_plan 写 exit_plans/；plan_order 的 prev_close 语义 = 盯盘日昨收）",
+    "config/inputs.conf（18:10 结算段名参数 + 17:50 委托单调度注释）",
+    "tests/test_paper_book_rules.py（规则一致性 / 防漂移）",
+    "tests/test_paper_book_exit.py（三条出场线与撮合行为）",
+    "tests/test_paper_book_exit_sizing.py（目标价预测 / 阶梯减仓 / 部分卖出落账）",
+    "tests/test_paper_order_pricing.py（挂单价基准 / 601188 与 605577 案例 / 拒绝错误基准）",
+    "scripts/paper_notify.py（推送唯一实现：渠道/事件/降噪/失败策略全读本文件）",
+    "scripts/nextday_order.py（17:50 出单后推 order_created）",
+    "scripts/paper_book.py（18:10 结算后推 settled）",
+    "scripts/paper_watcher.py（成交/放弃/撤单/减仓/连续取价失败自检）",
+    "tests/test_paper_notify.py（真源键、注入假渠道、幂等、失败不抛、各事件渲染）",
+    "scripts/paper_watcher.py（quote_is_fresh() 快照日期闸：观察池 / 减仓 / 买入三处都用，参数读 watch_scope.quote_freshness）",
+    "tests/test_paper_watcher_quote_freshness.py（昨收快照整轮跳过、当日快照放行、注入假 field/enabled 跟着变、不废单不推假信号）",
+    "deploy/selectstock-{quote-service,intraday-engine,alert-pusher,link-watchdog}.conf 与 /etc/supervisor/conf.d/ 同名副本（autostart=false）",
+    "config/inputs.conf（17:50 / 18:10 段注释里的推送说明）",
+    "config/paper_book_rules.json 的 execution 段（挂单 / 撮合 / 快照有效性 / T+1 / 不成交处置，version=2026-11-12）",
+    "scripts/paper_execution.py（纯函数：auction_phase / quote_is_tradable / resolve_fill_price / sell_watch_started，参数全读 execution 段）",
+    "scripts/paper_watcher.py（run_round 先过集合竞价闸门与快照有效性、成交价取 open；run_sell_round 买入当日直接返回）",
+    "config/inputs.conf（17:50 委托单 / 18:10 结算段注释的版本号与集合竞价说明）",
+    "tests/test_paper_book_auction_fill.py（开盘价成交 / 防漂移 / T+1 / 账本回填自洽）",
+    "scripts/paper_notify.py（EVENT_TITLES + render 的 fill_correction 分支：旧值/新值/错因，事件白名单仍只读本文件）",
+    "tests/test_paper_notify.py（更正事件渲染 + 注入假规则关掉该事件后 emit 不发）",
+    "deploy/selectstock-paper-watcher.conf 与 /etc/supervisor/conf.d 同名副本（user=home，消除 root 身份差异；改完 reread && update 并重启）",
+    "项目记忆与项目内 .workbuddy/memory/ 里的现行口径声明",
+    "~/.workbuddy/MEMORY.md 的影子账号口径指针",
+    "scripts/paper_exit_fill.py（共享落账纯函数 execute_sell：sell 流水 / 现金 / 持仓 / realized，watcher 与 settle 共用一份）",
+    "scripts/premarket_exit_plan.py（盘前静态预演：止损线 / 保本价 / 四档阶梯价 / 涨停 / 到期，参数全读 exit 段）",
+    "config/inputs.conf（新增 09:00 盘前计划调度段；18:10 结算段注释改为幂等兜底）",
+    "scripts/paper_watcher.py（run_sell_round 盘中即时落账 + 止损全清 + 推 exit_filled）",
+    "scripts/paper_book.py（--settle 幂等复核，当天已有盘中 sell 流水则跳过）",
+    "tests/test_intraday_exit_fill.py（触价即落账 / 止损 / 幂等 / 防漂移）",
+    "tests/test_premarket_exit_plan.py（静态预演价位 / 注入假规则跟着变）",
+    "scripts/paper_watcher.py（run_sell_round 在 quote_is_fresh 之后**必须**再调 execution.quote_is_tradable 并拦掉贴跌停，2026-11-12 23:05 补）",
+    "tests/test_paper_sell_quote_gate.py（卖出成交闸：9:15 虚拟价不落账 / 跌停封板不卖 / 价格越界拒绝 / 注入假规则跟着变）",
+    "scripts/paper_watcher.py（buy_blocked_by_holding 单票串行硬闸：run_round() 与常驻主循环都先过；2026-11-25 补）",
+    "tests/test_paper_watcher_single_position.py（持仓期间不许下第二只票 / 空仓与同票照常判定 / 取价都不许发生）",
+    "tests/test_paper_book_auction_fill.py（现金重放按代码跟踪持仓成本，兼容文件末尾追加的历史回填 sell）",
+    "scripts/paper_book.py（--report 剔除 voided 行，作废成交不进收益统计）",
+    "scripts/paper_exit_planner.py（estimate_ceiling 带出 collapsed 依据 + build_exit_plan 按 exit.sizing.collapse_hold 返回 None）",
+    "tests/test_paper_book_exit_sizing.py（目标价坍缩继续持有 / 封板全清与冲高回落全清不回归 / 注入假规则跟着变）",
+    "scripts/paper_reentry.py（纯函数 pick_reentry_candidate + regime_ok，参数全读 entry.reentry_after_sell / watch_scope）",
+    "scripts/paper_watcher.py 主循环（卖出清仓后接续买入，buy_blocked_by_holding 复用，当日最多买1只）",
+    "scripts/paper_book_audit.py（账本一致性自检，09:00/18:10 调用，漂移推 book_drift_alert）",
+    "scripts/paper_notify.py（EVENT_TITLES 新增 entry_plan_preview / book_drift_alert；页脚带 revision）",
+    "scripts/premarket_exit_plan.py（盘前同时生成 entry_plan_preview 预案）",
+    "tests/test_paper_reentry.py / tests/test_paper_book_audit.py（含注入假规则验证）",
+    "config/inputs.conf（09:00 盘前段注释补买入预案；新增账本自检调度说明）",
+    "config/paper_book_rules.json（execution.intraday_fill.stop_limit：挂单价 lift_pct / 14:57 兜底 / 挂单失效条件）",
+    "scripts/paper_exit_fill.py（stop_limit_price() / stop_limit_triggered() 纯函数：挂单价=触发现价×(1+lift_pct)，参数读真源）",
+    "scripts/paper_watcher.py（run_sell_round 止损分支改为挂单状态机：首触登记 state.stop_limit_order，现价>=挂单价按现价成交，14:57 兜底，成交后清挂单）",
+    "tests/test_paper_stop_limit.py（挂单价公式 / 未触及不卖 / 回到挂单价成交 / 14:57 兜底 / 幂等 / 注入假规则跟着变）",
+    "config/inputs.conf（盘中卖出段注释补止损挂单与兜底说明）",
+    "config/paper_book_rules.json 的 range_pricing 段（概率区间挂单口径：数据源/分位/保守偏移/15分钟重挂/卖出分档+兜底）",
+    "scripts/paper_range_pricing.py（纯函数：parse_minute / hist_range_quantiles / estimate_range / choose_bid / build_ask_ladder / should_rehang；参数全读 range_pricing）",
+    "scripts/paper_watcher.py（买入动态挂单状态机：每轮重估区间、15分钟/价格明显移动撤旧挂新；卖出分档挂单+触价兜底；止损口径不变）",
+    "data/paper_book/range_order_state.json / range_sell_state.json（独立挂单状态，换日重置，绝不写账本）",
+    "tests/test_paper_range_pricing.py（分时解析/历史分位/区间估计/保守分位选价/分档/重挂判定/幂等/注入假规则跟着变/账本不动）",
+    "config/inputs.conf（09:15 买入监控段注释补概率区间挂单与撤单重挂说明）"
+  ],
+  "known_issues_not_fixed": [
+    "paper_watcher.py 的 in_session() 不判交易日，周末也写复盘文件（等用户点头再修）"
+  ],
+  "fixed_issues": [
+    {
+      "date": "2026-11-25",
+      "issue": "持仓期间仍可买第二只票，新买单直接覆盖 state.holding",
+      "evidence": "2026-11-19 买入 001389 300 股 @82.11（含费 ¥24,645.32）；11-20 09:25 买入 601133 时持仓字段被覆盖，001389 止损从未落账（当日 low 77.20 < 止损线 78.0045），现金假性只剩 ¥8,039.54，权益曲线 11-20 像跌 75%",
+      "fix": "scripts/paper_watcher.py 新增 buy_blocked_by_holding()，run_round() 与常驻主循环都先过闸；tests/test_paper_watcher_single_position.py 钉住「持仓未清不许下第二只票」，空仓/同票照常判定",
+      "ledger": "按用户选择补记 11-20 止损：300 股 @78.00（止损线 78.0045），realized -1268.73，现金 ¥8,039.54 → ¥31,416.136；备份 data/paper_book/backup_20261125_081936/，后续流水未改",
+      "report": "scripts/paper_book.py --report 同步剔除 voided 行，11-12 601188 的 -3010 假止损不再进收益统计"
+    },
+    {
+      "date": "2026-12-02",
+      "issue": "止损按触发当轮实时现价全清，卖在杀跌最低档",
+      "evidence": "603358 2026-12-02 10:39:20 触发止损时 price=18.96=当时 low（日内最低），均价 19.38，比均价低 2.17%；当日后续又跌到 18.80、尾盘拉回 19.17。按现价砸 realized -1558.44；若挂 19.05 少亏 135、挂 19.17 少亏 315。",
+      "fix": "真源新增 execution.intraday_fill.stop_limit；paper_exit_fill.py 加挂单价纯函数；paper_watcher.run_sell_round 改挂单状态机 + 14:57 兜底；tests/test_paper_stop_limit.py。",
+      "ledger": "历史流水 603358 @18.96 不回改（用户未要求补记），新口径只对之后的交易生效。",
+      "report": "无影响"
+    }
+  ],
+  "changelog": [
+    {
+      "date": "2026-11-03",
+      "summary": "初版：本金 2.5 万、单票串行、止损 -8%、持满 10 交易日、无止盈"
+    },
+    {
+      "date": "2026-11-09 22:55",
+      "summary": "用户改口径：止损 -5%、新增浮盈即卖（保本价触发 / 盯盘价成交 / 价格达到即成交）、最多持仓 10 交易日；当日 002811 按涨停 22.59 补记卖出 1200 股，实现盈利 +3525.13"
+    },
+    {
+      "date": "2026-11-09 23:15",
+      "summary": "用户澄清「具体卖多少」= 卖多少股：新增盘中目标价预测（涨停封板/近20日振幅/剩余时间/强度因子）与阶梯分批减仓，落地 paper_exit_planner.py、watcher 盘中计算、settle 部分卖出；11-09 那笔封板 => progress=1 => 全清，结论不变，账本未回改"
+    },
+    {
+      "date": "2026-11-10 21:20",
+      "summary": "用户指出 601188 挂单价 4.11 算错：应以信号日收盘 4.61（盯盘日昨收）为基准，-2% => 4.52。修复 nextday_order.py 错位一个交易日的 bug，抽 paper_order_pricing.py 纯函数并接入规则真源，修正 target.json.prev_close 语义与 watcher 涨停价估算，新增防漂移测试；重生成 11-11 委托单，账本未动"
+    },
+    {
+      "date": "2026-11-10 22:40",
+      "summary": "用户确认「只用影子账号盯盘、只盯选出来的票、按交易逻辑推一份到钉钉，之前那个系统盯盘没啥用」；22:45 补充「可以多盯几个」、23:01 补充「持仓也一起盯」。核实影子账号盯盘原本只请求单票快照、与主盯盘零耦合；新增 watch_scope / notification 两段（观察池 = 榜单前 10 + 委托单 + 持仓，下单仍单票串行；ding_ops 全事件含 watch_signal / holding_status；幂等降噪、失败不阻断），新建 scripts/paper_notify.py 与 paper_order_pricing.observe_limit_price()，在出单/盯盘/结算三处挂推送，停用主盯盘 4 个常驻进程（autostart=false 可回滚），保留 scheduler 与盘后供血链；交易数值、账本、委托单均未改动"
+    },
+    {
+      "date": "2026-11-11 07:35",
+      "summary": "用户在宿主机执行停用 4 个主盯盘进程并重启 paper-watcher（supervisord.log 07:28:01~16 实证）。盘前干跑发现腾讯回吐 11-10 收盘快照、观察池多只票涨停封板，若 09:15 不校验日期会误把 601188 判「涨停封板买不进」→ mark_done 废掉当日委托单，并推 7 条昨天的假信号（按天幂等当天锁死）。新增 watch_scope.quote_freshness 真源段 + quote_is_fresh() 纯函数闸门：只有 quote_time 当日才参与任何判定，昨收快照整轮跳过（不算取价失败、不触发假告警）；同步作废声明、sync_checklist、防漂移测试。另给 target.json 的 watch_list 补上股票名称。账本、挂单价、股数、观察池名单均未变"
+    },
+    {
+      "date": "2026-11-12 05:10",
+      "summary": "用户纠正集合竞价口径「9:15 本身也可以挂单，如果出价比较高，会按开盘价成交」。核实 11-11 601188 开 4.31 / 高 4.61 / 低 4.20 / 收 4.29 / 跌停 4.15，旧账本把 09:15:13 集合竞价瞬时虚拟价 4.15 当成交价 => 幽灵成交，且买入当天就发三条减仓决策违反 T+1。新增 execution 段（9:15 挂单、9:25 按 open 撮合、快照有效性、T+1、不成交处置）+ scripts/paper_execution.py 纯函数 + paper_watcher.py 闸门；作废「>=09:30 才判成交」的错误建议。**账本已按用户口径回填**：11-11 601188 @4.31 / 6600 股 / fee 14.22 / cost_basis 4.3122 / 现金 64.897，同步修正 intraday 复盘并作废当日 exit_plan；备份 backup_20261112_0510/。出场三条线、挂单价公式、观察池、推送渠道均未变"
+    },
+    {
+      "date": "2026-11-12 05:35",
+      "summary": "用户要求「推送，添加吧」：① 新增第 10 种通知事件 fill_correction（成交更正），补发 11-11 601188 幽灵成交的钉钉更正：旧 4.15/6800 股 → 新 4.31/6600 股/cost 4.3122/现金 64.897，明确标注非当日新成交，不覆盖原 buy_filled 幂等记录；② supervisor 的 paper-watcher 配置加 user=home 消除 root 身份差异（root 下 pwdlib 不可见曾导致 11-11 全天推送静默丢失），同步 deploy/ 与 /etc/supervisor/conf.d 两份并 reread && update + 重启。交易数值、账本、出场口径、观察池均未改动"
+    },
+    {
+      "date": "2026-11-12 05:50",
+      "summary": "用户问「今天卖出策略能否提前规划、提前推策略、真成交后也推」，并选择「完整落地盘前计划」+「改盘中即时成交即推」。新增 execution.intraday_fill 段（触价即落账、成交价取实时现价、止损全清、18:10 退化为幂等兜底），notification 新增第 11/12 种事件 exit_plan_preview / exit_filled；新建 scripts/paper_exit_fill.py 共享落账函数、scripts/premarket_exit_plan.py 盘前静态预演（09:00 调度）；改 paper_watcher.run_sell_round 与 paper_book --settle；补防漂移测试。帐本 11-11 及之前按日线结算的历史流水不回改。备份 backup_20261112_0550/"
+    },
+    {
+      "date": "2026-11-12 23:20",
+      "summary": "修「卖出没走快照有效性闸」的实现漏洞（口径未变，是代码没落地 execution.quote_validity）：run_sell_round 原先只过 quote_is_fresh 就按现价落账，2026-11-12 09:15:20 把 601188 的 3.86（跌停价 = 集合竞价瞬时虚拟价，当日 low 4.14 / 收 4.72 涨停，全天未成交）写成「止损全清 6600 股、realized -3010」。现在补上 execution.quote_is_tradable + 贴跌停不卖两道闸，并新增 tests/test_paper_sell_quote_gate.py（5 条）。账本按用户选择「冲正 + 回填四档止盈」处理：该条假止损标 voided（不删），按 exit_plans/2026-11-12.json 的阶梯回填 4.37/4.43/4.49/4.54 × 1600/1700/1600/1700 股，现金 25515.42 → 29460.47，已实现 +935.06（原 -3010），持仓归零；同时清掉 22:58 两条 pytest 污染（测试未隔离 EXIT_PLAN_DIR，已修）。备份 backup_20261112_2315/"
+    },
+    {
+      "date": "2026-11-25",
+      "summary": "修「持仓期间仍可买第二只票」的实现漏洞（口径未变，执行 account.max_positions=1 / buy_only_when_flat=true）：11-19 买入 001389 300 股 @82.11（含费 ¥24,645.32）后，11-20 09:25 买入 601133 时 state.holding 被覆盖，001389 的止损再没人盯（当日 low 77.20 < 止损线 78.0045），卖出回款从未入账，现金假性只剩 ¥8,039.54、权益曲线 11-20 像跌 75%。paper_watcher.py 新增 buy_blocked_by_holding() 并在 run_round()/常驻主循环加闸，新增 tests/test_paper_watcher_single_position.py；现金重放测试改为按代码跟踪成本以兼容末尾追加的回填 sell；--report 同步剔除 voided 行。账本按用户选择补记 11-20 止损 300 股 @78.00（realized -1268.73），现金 ¥8,039.54 → ¥31,416.136；备份 backup_20261125_081936/，11-20 之后的后续流水未改。"
+    },
+    {
+      "date": "2026-11-27 23:50",
+      "summary": "修「目标价坍缩导致刚过保本就全清」：002727 当日振幅 4.117% > 近20日均幅 3.561%，left=0 → ceiling 坍缩到现价 13.36 → progress=1 → +0.15% 全清。用户明确目标未达成不该卖。新增 exit.sizing.collapse_hold：left<=0 且非封板且非冲高回落(fading=false)时 build_exit_plan 返回 None、继续持有，由 10 日上限与止损兜底；涨停封板全清与冲高回落全清两个已验证行为不变。备份 data/paper_book/backup_20261127_235010/。账本与历史流水不回改。"
+    },
+    {
+      "date": "2026-11-28 00:05",
+      "summary": "优化资金周转 + 可靠性：新增 entry.reentry_after_sell（卖出清仓后当日从观察池按排名接第一只触发低吸的票，排除刚卖出票/涨停/快照过期，当日最多买1只，仍走原撮合与T+1）；新增 09:00 盘前 entry_plan_preview 买入预案；新增 reliability 段——账本一致性自检 paper_book_audit.py + book_drift_alert 告警、所有推送页脚带口径 revision、买入环境过滤做成默认关闭的开关。备份 backup_20261128_000312/。账本与历史流水不回改。"
+    },
+    {
+      "date": "2026-12-02 21:11",
+      "summary": "用户指出 603358 止损卖在日内最低（10:39 现价 18.96 = 当时 low，均价 19.38），竞价交易应挂高价限价单而非按现价砸。新增 execution.intraday_fill.stop_limit：止损触发挂『现价×1.005』限价单，现价回到挂单价按更优现价成交，14:57 未成交按现价兜底；分批止盈/到期口径不变。真实源、代码、测试、文档同步；历史账本不回改。"
+    },
+    {
+      "date": "2026-12-16 08:10",
+      "summary": "用户要摒弃固定 -2% 低吸价与卖出单点触价成交，改为『用实时价格+已有条件估算今日高/低点概率区间，再决定挂在哪/挂多少/何时撤，非随机猜』。四次确认锁定：卖出挂单为主+触价兜底、引入分钟分时数据、挂保守分位（更优价格）、15 分钟超时撤旧挂新、卖出分档挂高点+兜底。新增 range_pricing 段（腾讯 minute 分时 + Mongo 历史 5m 分位标定 + 强度因子 + 剩余时间收敛 → P10~P90；买挂低点 P25、卖挂高点 P90/P75/P50 三档），新建 scripts/paper_range_pricing.py 纯函数与挂单状态机（独立 range_*_state.json，不碰账本）；成交仍复用原撮合与落账口径。revision→2026-12-16-rangepricing。账本、历史流水、当日委托、止损口径均未改；备份 backup_20261216_080816_rangepricing/。"
+    }
+  ],
+  "revision": "2026-12-16-rangepricing",
+  "reliability": {
+    "_authority": "可靠性/自检口径只在本段写一份；scripts/paper_book_audit.py 与 paper_notify 的版本 footer 都读本段。",
+    "book_audit": {
+      "enabled": true,
+      "module": "scripts/paper_book_audit.py（纯函数 + 命令行，09:00/18:10 调度调用）",
+      "checks": [
+        "按 book.jsonl 顺序重放现金：buy 扣 price*qty+fee，sell 加 price*qty-fee，结果 == state.json.cash（容差 0.01）",
+        "state.json.holding 若非空，book.jsonl 里必须有对应且未 voided 的 buy 流水",
+        "target.json 的 limit_price / price_base_close / buy_dip 三者自洽（沿用 entry.validation）",
+        "当日 sell 流水不得晚于其 buy（日期序）"
+      ],
+      "notify_event": "book_drift_alert",
+      "on_drift": "推告警但不改账本、不阻断交易；人工复核后再决定是否补记"
+    },
+    "push_rule_version": {
+      "enabled": true,
+      "field": "rule_version",
+      "source": "rules.revision（缺省回退 rules.version）",
+      "placement": "所有推送正文页脚统一附一行「口径 revision=...」"
+    },
+    "buy_regime_filter": {
+      "enabled": false,
+      "module": "scripts/paper_reentry.py 的 regime_ok()（预留）",
+      "planned": "弱势环境（大盘跌破关键均线且个股放量下跌）时不接飞刀，暂不启用，等用户确认阈值",
+      "why_disabled": "改动会实质减少买入次数，与「提高资金周转」目标需权衡；先做成真源开关，默认关"
+    }
+  },
+  "range_pricing": {
+    "_authority": "动态挂单口径只在本段写一份；scripts/paper_range_pricing.py 是纯函数实现（区间估计/分位选价/分档/重挂判定），paper_watcher.py 只取数与落盘。禁止在代码里另写分位数、超时分钟数、保守偏移或挂单档位。",
+    "version": "2026-12-16",
+    "decided_by": "用户 2026-12-16 07:56~08:07 四次确认：用实时价格+已有条件估算概率区间（非随机猜）；卖出挂单为主+触价兜底；引入分钟分时数据；挂保守分位（更优价格）；15 分钟超时撤旧挂新；卖出分档挂高点+兜底。",
+    "enabled": true,
+    "module": "scripts/paper_range_pricing.py（纯函数）+ scripts/paper_watcher.py（状态机：买入动态挂单 / 卖出分档挂单）",
+    "user_words": "用固定的价格交易经常挂单买不了、不知道挂多少卖出。改成猜今天最高点 X、最低点 Y——但不是瞎猜，是根据实时价格、用已有的条件估算出一组概率区间，再决定挂在哪、挂多少、什么时候撤。",
+    "why": "旧口径买入挂单价 = 信号日收盘×(1-2%) 写死，强势股根本不回落到 -2% → 天天买不进；卖出只有单点目标价按现价成交，没有主动挂单与撤单机制。改为用当日分钟分时 + 历史 5m 分布估出今日高/低点的 P10~P90 概率区间，按保守分位选挂单价，未成交按超时/价格明显移动撤旧挂新，卖出按高点区间分档挂单+触价兜底。",
+    "data_sources": {
+      "minute": {
+        "provider": "https://proxy.finance.qq.com/ifzqgtimg/appstock/app/minute/query",
+        "provider_note": "腾讯 proxy 分钟分时接口（纯 URL，取数函数直接拼 ?code=）；东财 push2his 本机 RST 故不用",
+        "param": "code=<sh/sz/bj+六位代码>",
+        "response_keys": "data.<sym>.data.data = 分时序列；每行 'HHMM 价格 累计量'；data.<sym>.qt.<sym> 为实时快照（字段同 tencent.py）",
+        "fallback": "接口不可用/无数据 → 退回 entry.limit_price 固定价挂单（不阻断交易），并在挂单状态记 source=fallback_fixed",
+        "why_not_eastmoney": "东财 push2his klt=5 本机间歇 RST（历史文档记录）；腾讯 proxy 的 m5/minute 实测可用，2026-12-16 实测 sh601126 返回 267 根分钟线",
+        "note": "分钟分时为当日实时数据，仅用于估计『今日还能到哪』，不写账本、不改历史流水"
+      },
+      "historical_5m": {
+        "provider": "本机 MongoDB eastmoney_news.stock_kline_5m（约 1404 万条，覆盖到 2026-10-28）",
+        "fields": "code / date('YYYY-MM-DD HH:MM') / open / high / low / close / volume / amount",
+        "usage": "取 signal_day 之前近 N 个交易日，按日聚合出每日 high/prev_close-1 与 low/prev_close-1，得到该票日内高点涨幅、低点跌幅的历史分布，标定点位分位（P10~P90）。数据到 10-28、当日无 5m 时，用最近可得片段；仍不可用则退回 exit.sizing.default_amp_pct 的对称分布。",
+        "lookback_days": 60,
+        "fallback_days": 20,
+        "why": "只用历史分布做『点位相对昨收的幅度』标定，今日幅度由实时分时推进；不涉及未来数据，不用于账本"
+      }
+    },
+    "interval": {
+      "_what": "估计『今日最低点』与『今日最高点』的一组概率分位（相对昨收的百分比），再折算成价格区间。",
+      "quantiles": [0.1, 0.25, 0.5, 0.75, 0.9],
+      "low_label": "今日最低点分布（负值，相对昨收）",
+      "high_label": "今日最高点分布（正值，相对昨收）",
+      "method": [
+        "基准 = 历史近 N 日 low/prev_close-1 与 high/prev_close-1 的分位数（hist_low_p10..p90 / hist_high_p10..p90）",
+        "实时推进 = 当日分时已走幅度(已见 low/high 相对昨收) + 剩余时间比例 × 强度因子（复用 exit.sizing.strength 的量比/主动买/均价线/冲高回落）",
+        "今日低点分位 = min(历史低点分位, 昨收×(1 - 已潜在下探幅度))，钳在跌停价内；今日高点分位 = max(历史高点分位, 昨收×(1 + 已潜在上冲幅度))，钳在涨停价内",
+        "已走幅度越大、剩余时间越少，区间向已见高低点收敛；早盘区间宽、尾盘区间窄",
+        "输出：low_p10..p90 / high_p10..p90 价格数组 + 依据（历史分位、已走幅度、剩余时间、强度、收敛权重）"
+      ],
+      "clamp": "所有分位价钳在 [跌停价, 涨停价] 内；low <= 现价 <= high 至少保证中位一致（P50 不动点约束）",
+      "min_samples": 3,
+      "fallback_amp_pct": 8.0
+    },
+    "buy": {
+      "_what": "把固定 -2% 低吸价换成低点区间的保守分位价；挂单后按超时/价格明显移动撤旧挂新。",
+      "enabled": true,
+      "quantile": 0.25,
+      "quantile_note": "保守=挂更优价格=更低买价：取低点分布 P25（比 P50 更低，更难成交但价更优）。用户 2026-12-16 选『保守（更优价格）』。",
+      "max_dip_from_last": 0.035,
+      "max_dip_from_last_note": "挂单价不得低于『现价×(1-max_dip_from_last)』，防止在下跌中一路追挂更低价变成接飞刀；低于则按该下限挂。",
+      "cap_vs_fixed": false,
+      "cap_vs_fixed_note": "是否不得比旧固定价更高（更贵）。默认 false：区间价可高于 -2% 固定价，才能解决『强势股买不进』。",
+      "qty_rule": "按挂单价与可用现金整手买满（沿用 paper_order_pricing.compute_pricing 的费用与整手口径）",
+      "rehang": {
+        "enabled": true,
+        "timeout_minutes": 15,
+        "timeout_note": "用户 2026-12-16 定 15 分钟：挂单满 15 分钟未成交即重估。原例子里的『一小时』用户最终改成 15 分钟。",
+        "repricing_threshold_pct": 0.004,
+        "repricing_threshold_note": "新估挂单价相对当前挂单价移动超过 0.4%（向上或向下）也可提前撤旧挂新，不必等满 15 分钟。",
+        "max_rehangs_per_day": 8,
+        "state_file": "data/paper_book/range_order_state.json",
+        "state_file_note": "动态挂单状态独立于账本 state.json/book.jsonl，绝不写账本；只记当日 code/挂单价/挂单时间/重挂次数/预测依据。换日重置。",
+        "settle_by": "14:57",
+        "settle_rule": "到 14:57 仍未成交 → 撤单，记『未触及』，收盘复盘，不追高（沿用 execution.no_fill_actions.not_touched_by_close）"
+      },
+      "fill": "成交判定完全复用 paper_execution.resolve_fill_price / quote_is_tradable（9:25 开盘价或盘中触及限价，取更优价，绝不取集合竞价瞬时虚拟价）；本段只决定『挂单价是多少』，不改撮合。",
+      "no_fill_actions": "涨停封板买不进→give_up；快照不新鲜/无成交量→整轮跳过；与 execution 段一致。",
+      "why_not_random": "挂单价来自『历史真实分布分位 × 当日实时分时推进 × 强度因子 × 剩余时间收敛』，每个因子都是已有可观测量，不含随机数；同一组输入必得同一挂单价（纯函数，可测试复现）。"
+    },
+    "sell": {
+      "_what": "把『到目标价按现价成交』改成按高点区间的保守分位分档挂限价卖单 + 触价兜底；止损挂单口径（execution.intraday_fill.stop_limit）不变。",
+      "enabled": true,
+      "mode": "ladder_then_fallback",
+      "ladder_quantiles": [0.9, 0.75, 0.5],
+      "ladder_quantiles_note": "保守=挂更高卖价：从高点分布 P90→P75→P50 由高到低分档挂单；越高的档越难成交但价越优。用户 2026-12-16 选『分档挂高点+兜底』。",
+      "ladder_cum_ratio": [0.25, 0.5, 1.0],
+      "ladder_cum_ratio_note": "三档累计卖出比例：P90 挂 1/4、P75 累计 1/2、P50 累计全清。与 exit.sizing.ladder 的分批减仓思想一致，但价位改由高点概率区间给。",
+      "quantile_note": "若高点坍缩（历史分布不可用），退回 exit.sizing.estimate_ceiling 的现算目标价单档挂出。",
+      "fallback": {
+        "enabled": true,
+        "after": "14:57",
+        "rule": "挂单档位到 14:57 仍未全部成交 → 剩余持仓按当轮现价兜底全清，保证当日出场、不跨日；与 stop_limit.fallback_rule 一致。",
+        "touch_rule": "盘中现价触及某档挂单价即按更优现价成交该档股数（限价卖单价 <= 现价即成交），沿 execution.intraday_fill 的触价即落账。"
+      },
+      "stop_unchanged": "止损仍走 execution.intraday_fill.stop_limit：现价<=止损线先挂『现价×1.005』限价单、14:57 未成交按现价兜底；本段分档挂单只在『止损未触发』的止盈分支生效。",
+      "qty_rule": "每档卖出股数 = round_lot_down(orig_qty × 累计比例) - 已卖股数，沿 exit.sizing 的整手与幂等口径（state.holding.sold_qty）。",
+      "fill": "卖出与买入一样过 execution.quote_is_tradable + 贴跌停不卖闸；落账走 paper_exit_fill.execute_sell，推 exit_filled。",
+      "state_file": "data/paper_book/range_sell_state.json",
+      "state_file_note": "卖出分档挂单状态独立文件，记录当日 code/各档挂单价与剩余股数/挂单时间；不写账本、换日重置。",
+      "why": "用户 2026-12-16 要『不知道挂多少卖出比较好』→ 用高点概率区间分三档挂，价高能成交就多留仓位等更高档，尾盘兜底保证出场。"
+    },
+    "supersedes": "旧口径『买入固定 信号日收盘×(1-2%)』『卖出到目标价按现价成交、无主动挂单与撤单』自 2026-12-16 起对后续交易日作废；历史账本与委托单不回改。",
+    "ledger": "本段所有挂单/撤单状态写独立 range_*_state.json，绝不改 state.json.cash/holding 与 book.jsonl 历史流水；成交时才由原有 execute_sell/buy 路径按既有口径落账。",
+    "evidence": "2026-12-16 实测：腾讯 minute 接口 sh601126 返回 267 根；Mongo 5m 601126 近20日 low 分位 P10/P25/P50/P75=-6.45/-4.75/-3.61/-1.54%、high 分位 P25/P50/P75/P90=-0.13/0.92/2.54/3.34%。"
+  }
+}

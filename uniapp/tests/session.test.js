@@ -75,3 +75,25 @@ test("setTokens 不传 refresh 时保留旧 refresh（服务端没给就别自�
   setTokens({ access_token: "t2" });
   assert.equal(loadSession().refresh, "r1");
 });
+
+test("冷启动 storage 尚未挂载：读失败要保留内存态，不能误判未登录", () => {
+  withUniMock();
+  setSession({ access_token: "keep", refresh_token: "keep-r" });
+  globalThis.uni.getStorageSync = () => { throw new Error("storage not ready"); };
+  assert.equal(loadSession().token, "keep");
+  assert.equal(isLoggedIn(), true, "一次 IO 异常不该把用户踢回登录页");
+});
+
+test("storage 读写全抛错：登录/登出流程仍不崩，内存态可用", () => {
+  globalThis.uni = {
+    setStorageSync() { throw new Error("quota exceeded"); },
+    getStorageSync() { throw new Error("storage not ready"); },
+    removeStorageSync() { throw new Error("storage not ready"); },
+  };
+  assert.doesNotThrow(() => setSession({ access_token: "m2", refresh_token: "r2" }));
+  assert.equal(isLoggedIn(), true);
+  assert.doesNotThrow(() => setTokens({ access_token: "m3" }));
+  assert.equal(loadSession().token, "m3");
+  assert.doesNotThrow(() => clearSession());
+  assert.equal(isLoggedIn(), false);
+});

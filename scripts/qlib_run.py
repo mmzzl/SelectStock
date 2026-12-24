@@ -3,14 +3,20 @@
 数据来自 `scripts/qlib_export_kline.py`（Mongo 两批互补日线）+ qlib 自己的 `dump_bin.py`，
 本脚本不碰本地 parquet，也不碰旧的回测引擎——按「从数据到回测全部走 qlib」的要求实现。
 
-四条写死在代码里的口径（改任何一条，历史读数就不可比）：
-1. **标签 `Ref($close,-5)/Ref($close,-1)-1`**：T 日收盘算特征 → T+1 收盘买 → T+5 收盘卖。
+口径（改任何一条，历史读数就不可比；下面第 1/2 条描述的是**历史默认**
+`--label-entry=next --label-horizon=5`，不是线上模型的口径）：
+1. **标签默认 `Ref($close,-5)/Ref($close,-1)-1`**：T 日收盘算特征 → T+1 收盘买 → T+5 收盘卖。
    特征绝不包含 T+1 的任何信息，符合本项目「T 日信号只能 T+1 用」的防前瞻红线。
-2. **回测不做额外平移**：qlib 的 TopkDropout 在交易日 T 决策时读的是 **T−1 日**的信号
+   标签现由 `--label-entry/--label-horizon` 决定（见 `label_formula()`）；线上模型
+   `data/qlib/model/meta.json` 是 **entry=open / H=1**：T+1 开盘买、T+1 收盘卖。
+2. **回测不做额外平移（仅对 entry=next 成立）**：qlib 的 TopkDropout 在交易日 T 决策时读的是 **T−1 日**的信号
    （`TradeCalendarManager.get_step_time(trade_step, shift=1)`，源码写明 shift>0 取更早一根），
    成交价是 T 日收盘。于是「特征日 F 的分数 → F+1 收盘成交」天然成立，
-   而 F+1 收盘正是标签的买入价。再手动平移一次就变成 F+2 成交、拿 F+1 的标签算收益，
+   而 F+1 收盘正是 entry=next 标签的买入价。再手动平移一次就变成 F+2 成交、拿 F+1 的标签算收益，
    两侧口径错位——所以这里刻意**不**平移。
+   ⚠ 但 entry=open/close/dir/dip 的买点不是 T+1 收盘 ⇒ 回测成交时点与标签不同段。
+   `run_*.json` 会写 `backtest.label_alignment` 明示这一点：TopkDropout 的年化/回撤只作
+   组合层参考，不能拿来判断该标签下的模型好坏。要对齐撮合得另起一批，别悄悄改这一条。
 3. **票池只按训练段的流动性选**：`--universe` 取 train_beg→train_end 日均成交额最大的一批**股票**
    （剔场内基金/指数/B股/北交所）。用训练段是因为「谁有流动性」这件事本身是历史事实，
    拿测试段的排名当票池就是把未来信息塞进组合，和用今天的沪深300成分股回测2016年一样假。
@@ -23,11 +29,19 @@
 5. **滚动重训必须冻结票池**（`--pool-file`）：票池按训练段流动性重挑一次，`train_end` 一挪就换血
    （批次 I 实测 59/300），于是「第 8 名」「跌出前 100 才卖」在不同臂之间比的不是同一批票。
    冻结池之后，滚动只推进训练窗，横截面的定义不变，两臂的逐日 IC 才能按日配对。
+6. **验收仪器必须跟随标签口径**（2026-11-10 修，旧行为已作废）：分层表/文案曾写死
+   `shift(-5)/shift(-1)-1`（T+1 收盘→T+5 收盘），而线上标签是 entry=open/H=1，
+   两边不是同一段收益，五分档会把模型好坏判反。现在 `scripts/qlib_eval_spec.py`
+   的 `LABEL_LEGS` 是唯一真源，`forward_returns()`、`quintile_table` 文案、
+   `run_*.json` 的 `evaluation` 段都从它派生；`check_label_matches_legs()` 在训练前
+   硬校验标签与验收腿一致。默认 entry=next/H=5 逐值不变 ⇒ 历史读数仍可比。
+   IC 一直用 dataset 的 label（跟随 --label-entry），本来就是对的，未改动。
 
 产物除了聚合读数，还落两份**逐日**序列（批次 L 的仪器，缺了就每次滚动重训只能报点估计）：
 `data/qlib/ic_daily_<run_id>.parquet`（逐日秩相关/Pearson/横截面只数/Q5−Q1 日差）与
 `data/qlib/pred_<run_id>.parquet`（测试段逐日逐票打分）；两臂配对检验用
-`scripts/qlib_ic_pair.py`，5 日重叠标签 ⇒ 逐日 t 要 ÷√5 才是接近真实的读数。
+`scripts/qlib_ic_pair.py`。**只有 H=5 的重叠标签**才要把逐日 t ÷√5 才是接近真实的读数；
+H=1（线上口径）标签不重叠，不需要这个修正。
 
 内存约束：实测每行样本约 3.65 KB（冒烟：120 只 × 2019-2021 = 87,600 行 → 峰值 670 MB，
 扣掉 Python+qlib+pandas 的 ~350 MB 底板）。本机只剩 ~5.5G，800 只 × 10 年 ≈ 210 万行 ≈ 8G
@@ -60,6 +74,14 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from stock_selector_qlib.backtest import EXCHANGE_KWARGS, no_limit_blocking  # noqa: E402
+from scripts.qlib_eval_spec import (  # noqa: E402
+    DIP_BOARD_PCT,
+    DIP_GAP_MAX,
+    check_label_matches_legs,
+    eval_return_spec,
+    forward_returns_from_frame,
+    backtest_alignment,
+)
 
 QLIB_DIR = Path("/data/work/qlib_data/cn")
 CSV_DIR = Path("/data/work/qlib_data/csv")
@@ -92,8 +114,10 @@ LABEL_ENTRIES = ("next", "close", "open", "dir", "dip")
 # 的直接后果，不是塞票。改一处必须同步 api._dip_levels 的规则价。
 # 下界 0.905（≈跌停一字买不进）在 2026-10-29 随「跌停放弃」一起取消——他点名这条不适应，
 # 回测也不再挡涨跌停，标签再留下界就是拿一条已经不执行的规则教模型。
-_LABEL_BOARD = "Gt(Div(Sub($close, Ref($close,1)), Ref($close,1)), 0.0975)"
-LABEL_DIP_FMT = f"If(And({_LABEL_BOARD}, Lt({_LABEL_GAP}, 0.95)), {_LABEL_RET}, 0)"
+# 阈值从 qlib_eval_spec 导入（唯一真源）：标签表达式与验收收益共用一份数字，
+# 否则「改了触发带却只改一侧」会静默造出第二份口径（2026-11-10 的教训）。
+_LABEL_BOARD = f"Gt(Div(Sub($close, Ref($close,1)), Ref($close,1)), {DIP_BOARD_PCT})"
+LABEL_DIP_FMT = f"If(And({_LABEL_BOARD}, Lt({_LABEL_GAP}, {DIP_GAP_MAX})), {_LABEL_RET}, 0)"
 
 
 def label_formula(horizon: int = 5, entry: str = "next") -> str:
@@ -297,7 +321,13 @@ def daily_ic(pred: pd.Series, label: pd.Series) -> dict:
 
 def dump_ic_daily(dest: Path, run_id: str, ic_valid: pd.DataFrame, ic_test: pd.DataFrame,
                   spread: pd.Series) -> Path:
-    """逐日读数落盘成一张宽表：配对检验拿它当输入，不需要重新训练任何一方。"""
+    """逐日读数落盘成一张宽表：配对检验拿它当输入，不需要重新训练任何一方。
+
+    ⚠ `ls_spread` 的口径 = 本次 `evaluation.forward_return`（2026-11-10 起跟随
+    --label-entry/--label-horizon）。历史 parquet 是写死的 T+1→T+5 收盘收益，
+    拿 `qlib_ic_pair.py` 配对两臂时**必须两个 run 用同一个 entry/H**，否则比的是两段
+    不同的收益。列名保持不变，旧 parquet 仍读得了，但别混着比。
+    """
     frame = pd.DataFrame(index=sorted(set(ic_valid.index) | set(ic_test.index)))
     for seg, ic in (("valid", ic_valid), ("test", ic_test)):
         frame[f"spearman_{seg}"] = ic["spearman"]
@@ -319,7 +349,11 @@ def dump_predictions(dest: Path, run_id: str, pred: pd.Series) -> Path:
 
 
 def quintile_table(pred: pd.Series, fwd_ret: pd.Series) -> tuple[pd.DataFrame, pd.Series]:
-    """按当天预测分五档，看真实 5 日收益是否单调——比一个平均 IC 更能说明「能不能用」。
+    """按当天预测分五档，看**与训练标签同口径**的真实收益是否单调——比 IC 更能说明「能不能用」。
+
+    2026-11-10 之前这里量的是写死的 T+1→T+5 收盘收益，与 entry=open/H=1 的线上标签
+    不是同一段，读数会把模型好坏判反；现在收益由 `forward_returns()` 按
+    `eval_return_spec(--label-entry, --label-horizon)` 生成，本函数不再假定任何持有期。
 
     返回 (分档聚合表, 逐日「最好档 − 最差档」价差序列)。价差序列单独给 t：
     同一天内部相减已经把大盘波动抵消了，用两档各自的标准差合并会**低估**显著性。
@@ -353,13 +387,20 @@ def t_stat(series: pd.Series) -> float:
     return float(series.mean() / (sd / np.sqrt(len(series)))) if sd else float("nan")
 
 
-def forward_returns(qlib, instruments: list[str], beg: str, end: str) -> pd.Series:
-    """直接从 bin 里取收盘价算 T+1→T+5 的真实收益，用于分层表（绕开 CSRankNorm 后的标签）。"""
-    close = dt_inst(qlib.data.D.features(instruments, ["$close"], start_time=beg,
-                                        end_time=end)["$close"])
-    grp = close.groupby(level="instrument", group_keys=False)
-    fwd = grp.shift(-5) / grp.shift(-1) - 1.0
-    return fwd.dropna().rename("ret")
+def forward_returns(qlib, instruments: list[str], beg: str, end: str,
+                    *, entry: str = "next", horizon: int = 5,
+                    board_pct: float = DIP_BOARD_PCT, gap_max: float = DIP_GAP_MAX) -> pd.Series:
+    """直接从 bin 取价，算**与本次训练标签同一段**的真实收益，用于分层表。
+
+    旧实现写死 `shift(-5)/shift(-1)-1`（T+1 收盘 → T+5 收盘），只为历史默认
+    entry=next/H=5 正确；线上模型是 entry=open/H=1，继续用它等于拿另一段收益验收。
+    现在按 `--label-entry/--label-horizon` 生成 spec，取数窗口由 spec 决定；
+    绕开 CSRankNorm 后的标签这一点不变（要看的是真实收益幅度，不是排名值）。
+    """
+    spec = eval_return_spec(horizon, entry, board_pct=board_pct, gap_max=gap_max)
+    frame = qlib.data.D.features(instruments, list(spec.fields), start_time=beg,
+                                 end_time=end)
+    return forward_returns_from_frame(frame, spec)
 
 
 def run_backtest(qlib, signal: pd.Series, beg: str, end: str, topk: int, n_drop: int,
@@ -476,12 +517,15 @@ def main() -> int:
                          "早停等于在自家数据上挑轮数；此时树数必须由人定，且应对齐已上线那份的实测棵数，"
                          "否则「换了更新的数据」和「换了模型大小」会混在一起")
     ap.add_argument("--label-horizon", type=int, default=5,
-                    help="标签周期 H：T+1→T+H 的收益（默认 5 = 历史口径）。批次 P 用它比较 T+10/T+20；"
-                         "改了它就是改训练目标，与历史读数不可直接比")
+                    help="标签周期 H：卖出腿在 T+H 收盘（默认 5 = 历史口径）。批次 P 用它比较 T+10/T+20；"
+                         "改了它就是改训练目标，与历史读数不可直接比。验收收益会跟着 H 一起变")
     ap.add_argument("--label-entry", choices=list(LABEL_ENTRIES), default="next",
-                    help="入场口径：next=T+1 收盘买（历史批次全部如此，T→T+1 那段不在标签里）；"
-                         "close=信号日收盘就买（批次 U 用，对应 App 给的基准价与用户实际的尾盘买入）；"
-                         "dip=条件交易（批次 F2 用：明开低开 5% 起才买、当天收盘卖，非触发日 0；"
+                    help="入场口径（同时决定训练标签与验收收益的买入腿，见 qlib_eval_spec.py）："
+                         "next=T+1 收盘买（历史批次全部如此，T→T+1 那段不在标签里）；"
+                         "close=信号日收盘就买（批次 U 用，含交易不到的隔夜腿，§37.12 已否定）；"
+                         "open=T+1 开盘买（**线上模型 batchW_c3 用的就是 open/H=1**，唯一可执行的腿）；"
+                         "dir=open 的 Sign 版本（批次 Y，优化命中率而非幅度）；"
+                         "dip=条件交易（批次 F2：明开低开 5%% 起才买、当天收盘卖，非触发日 0；"
                          "不设下界——2026-10-29 取消跌停放弃/涨跌停挡单）")
     ap.add_argument("--feature-set", choices=["base", "trend", "style", "full", "trendlu"], default="trend",
                     help="特征集：base=Alpha158 原味；trend=+批次N趋势列（历史可比口径）；"
@@ -523,6 +567,14 @@ def main() -> int:
         label = label_formula(args.label_horizon, args.label_entry)
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
+    # 验收口径必须与训练标签同源：标签腿或 LABEL_LEGS 任一侧被单独改动都直接拦下，
+    # 不许跑完 5 分钟训练才拿一张错位口径的分层表骗人（2026-11-10）。
+    try:
+        eval_spec = eval_return_spec(args.label_horizon, args.label_entry,
+                                     board_pct=DIP_BOARD_PCT, gap_max=DIP_GAP_MAX)
+        check_label_matches_legs(label, eval_spec)
+    except ValueError as exc:
+        raise SystemExit(f"验收口径与训练标签不一致：{exc}") from exc
     run_id = args.run_id or pd.Timestamp.now().strftime("%Y%m%d-%H%M%S")
     REPORT_DIR.mkdir(parents=True, exist_ok=True)
 
@@ -586,7 +638,8 @@ def main() -> int:
                      colsample_bytree=0.6, subsample=0.7, reg_alpha=10.0, reg_lambda=10.0,
                      n_estimators=600, num_thread=4, verbose=-1, **gbdt_kwargs, **round_kwargs)
     print(f"训练 {segments['train']} / 验证 {segments['valid']} / 测试 {segments['test']}")
-    print(f"标签 T+1→T+{args.label_horizon}：{label}")
+    print(f"标签（{eval_spec.description}）：{label}")
+    print(f"验收收益：{eval_spec.return_formula}  ← 与标签同源，不再是写死的 5 日收益")
     if args.fixed_trees:
         import lightgbm as lgb
 
@@ -656,13 +709,24 @@ def main() -> int:
         "fixed_trees": args.fixed_trees,
         "holdout": holdout,
         "label_formula": label,
+        "evaluation": {
+            "label_entry": args.label_entry,
+            "label_horizon": args.label_horizon,
+            "forward_return": eval_spec.description,
+            "forward_return_formula": eval_spec.return_formula,
+            "quintile_window": "与训练标签同源（旧版写死 T+1→T+5 收盘，已作废）",
+            "ic_source": "dataset label（DK_L / CSRankNorm 后），本来就跟随 --label-entry",
+            "backtest_alignment": backtest_alignment(eval_spec),
+        },
         "ic_valid": ic_summary(ic_valid) if ic_valid is not None else None,
         "ic_test": ic_summary(ic_test) if ic_test is not None else None,
     }
     if holdout:
         print(json.dumps(report["ic_valid"], indent=2, ensure_ascii=False))
         print(json.dumps(report["ic_test"], indent=2, ensure_ascii=False))
-        fwd = forward_returns(qlib, pool, args.test_beg, args.test_end)
+        fwd = forward_returns(qlib, pool, args.test_beg, args.test_end,
+                              entry=args.label_entry, horizon=args.label_horizon,
+                              board_pct=DIP_BOARD_PCT, gap_max=DIP_GAP_MAX)
         table, spread = quintile_table(pred_test, fwd)
         report["ic_daily_file"] = str(dump_ic_daily(REPORT_DIR, run_id, ic_valid, ic_test, spread))
         report["pred_file"] = str(dump_predictions(REPORT_DIR, run_id, pred_test))
@@ -675,7 +739,7 @@ def main() -> int:
                  (table.loc[0, "std"] / np.sqrt(table.loc[0, "count"]))))
             report["quintile_long_short_daily_mean_pct"] = round(float(spread.mean() * 100), 4)
             report["quintile_long_short_paired_t"] = t_stat(spread)
-            print("五分档真实 5 日收益（档位 0=预测最差 → 4=预测最好）：")
+            print(f"五分档真实收益（{eval_spec.description}；档位 0=预测最差 → 4=预测最好）：")
             print(table)
             print(f"最好档 − 最差档：合并 t {report['quintile_long_short_pooled_t']:.2f} / "
                   f"同日配对 t {report['quintile_long_short_paired_t']:.2f}"
@@ -691,7 +755,11 @@ def main() -> int:
             json.dumps(report, indent=2, ensure_ascii=False, default=float), encoding="utf-8")
         report["backtest"] = run_backtest(qlib, pred_test, args.test_beg, args.test_end,
                                          args.topk, args.n_drop, args.benchmark)
+        alignment = report["evaluation"]["backtest_alignment"]
+        report["backtest"]["label_alignment"] = alignment
         print("回测（TopkDropout：qlib 在 T 日读 T−1 日信号、按 T 日收盘成交，含成本与涨跌停）：")
+        if not alignment["buy_point_aligned"]:
+            print(f"⚠ 口径提示：{alignment['note']}")
         print(json.dumps(report["backtest"], indent=2, ensure_ascii=False))
 
     # 最新一个交易日的选股名单：用训练段之外的模型给分，特征只到当日收盘

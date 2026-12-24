@@ -359,3 +359,29 @@ def test_the_same_day_alerts_only_once(monkeypatch):
     assert len(sent) == 1
     assert "1554" in sent[0] and "2882" in sent[0]
     serving._alerted_dates.clear()
+
+
+def test_bar_coverage_problem_is_the_pregate_reading():
+    """行情薄日单独成一条读数：分子＝当天面板里有柱子的只数，分母＝闸门前的名单。"""
+    from stock_selector_qlib import serving
+
+    p = serving.bar_coverage_problem("2026-11-02", with_bar=42, pool=900)
+    assert (p["ranked"], p["pool"]) == (42, 900)
+    assert p["ratio"] == pytest.approx(0.0467, abs=0.001)
+    assert "日线" in p["label"]
+    # 满盘不报
+    assert serving.bar_coverage_problem("2026-11-02", with_bar=898, pool=900) is None
+
+
+def test_alert_text_says_which_layer_is_thin(monkeypatch):
+    """告警话术要指着坏的那一层说：2026-11-02 那次「打分进榜 2/3 只」听着像正常，
+    真相是「900 只名单里只有 42 只有日线」。"""
+    from stock_selector_qlib import serving
+
+    sent: list[str] = []
+    monkeypatch.setattr(serving, "_send_alert", lambda title, text: sent.append(text))
+    serving._alerted_dates.clear()
+    assert serving.alert_ranking_coverage(
+        serving.bar_coverage_problem("2026-11-02", with_bar=42, pool=900)) is True
+    assert "42" in sent[0] and "900" in sent[0] and "日线" in sent[0]
+    serving._alerted_dates.clear()

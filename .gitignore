@@ -28,3 +28,11 @@ mlruns/
 
 # 本地出包产物（APK 15MB 级，不进库，走升级包表/网盘）
 dist/
+stock_selector_api/frontend/static/downloads/
+
+# 本地回收站与 Agent 会话数据（不入库）
+.Trash-0/
+.workbuddy/
+
+# UIA 层级 dump 临时产物
+*_hierarchy_*.xml

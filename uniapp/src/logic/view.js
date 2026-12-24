@@ -98,6 +98,7 @@ function legacyConviction(r, withLine) {
 }
 
 /** 可信度主行：接口给了结构化百分比就是「可信度 62%」，否则退回老的 suggestion 文案（不回归）。
+ *  2026-11-03 口径定稿：可信度 = 对当前动作的支持度（sell=P、hold=1−P），两边同一叫法。
  *  详情页需要卖点线段时传 withLine=true。 */
 export function convictionHead(r, withLine = false) {
   const pct = convictionPct(r);

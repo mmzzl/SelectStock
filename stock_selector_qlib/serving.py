@@ -19,7 +19,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
-from stock_selector_qlib import artifacts, guardrails, pref
+from stock_selector_qlib import artifacts, entry_quality, guardrails, pref
 
 logger = logging.getLogger("qlib_serving")
 # 每天靠这一条 INFO 确认「真的给整个名单打了分、几只进榜、耗时多少」，而模块自建的 logger
@@ -310,6 +310,31 @@ def guard_notes() -> dict:
         return dict(_cache.get("guard") or {})
 
 
+_alerted_news_dates: set[str] = set()
+
+
+def alert_news_stale(date: str, used_date: str) -> bool:
+    """当天盘前新闻快评没落盘、退回了旧闻时推一条钉钉，同一天只推一次。"""
+    with _cache_lock:
+        if date in _alerted_news_dates:
+            return False
+        _alerted_news_dates.add(date)
+    text = (f"{date} 盘前新闻快评没赶上，入场质量层退回了 {used_date or '更早'} 的新闻。\n"
+            "当天新到的利好/利空没进选股。查 scripts/news_flash.py 的调度与日志；"
+            "LLM 全失败时它会以退出码 3 收场并保留旧文件，这是预期的降级，不是选股崩了。")
+    try:
+        _send_alert("选股新闻降级提醒", text)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("新闻降级告警发不出去：%s", exc)
+    return True
+
+
+def quality_notes() -> dict:
+    """最近一次打分里被入场质量层挡下的票（代码 → reason）；关掉时是空表。"""
+    with _cache_lock:
+        return dict(_cache.get("quality_notes") or {})
+
+
 class RankingNotReady(RuntimeError):
     """当日全票池的分数还没算好，而这条调用明确说了「不等」。
 
@@ -328,15 +353,28 @@ _alerted_dates: set[str] = set()
 
 
 def ranking_coverage_problem(date: str, ranked: int, pool: int,
-                             min_ratio: float = RANK_MIN_RATIO) -> dict | None:
+                             min_ratio: float = RANK_MIN_RATIO,
+                             label: str = "打分进榜") -> dict | None:
     """进榜只数明显少于名单时给出读数（含分子分母），否则 None。名单为空不判（上游是硬错）。"""
     if pool <= 0:
         return None
     ratio = ranked / pool
     if ratio >= min_ratio:
         return None
-    return {"date": date, "ranked": ranked, "pool": pool,
+    return {"date": date, "ranked": ranked, "pool": pool, "label": label,
             "ratio": round(ratio, 3), "min_ratio": min_ratio}
+
+
+def bar_coverage_problem(date: str, with_bar: int, pool: int,
+                         min_ratio: float = RANK_MIN_RATIO) -> dict | None:
+    """**闸门前**的行情覆盖：名单里有多少只那天真的落在面板上。
+
+    为什么不能只看「打分进榜 x/y」：主榜有人群闸门（涨幅≥5%）后，分母 y 已经被闸门缩到
+    几只，2/3、3/3 这种读数永远 ≥ 下限、永远不响。2026-11-02 就是这么静默过去的——
+    日线只落库 595/6922 只，池内 42/900 只有柱子，榜上出 2 只，日志看着却像正常。
+    """
+    return ranking_coverage_problem(date, with_bar, pool, min_ratio=min_ratio,
+                                    label="当日面板有日线")
 
 
 def _send_alert(title: str, text: str) -> None:
@@ -351,14 +389,22 @@ def alert_ranking_coverage(problem: dict | None) -> bool:
     """把打分覆盖问题推出去，同一天只推第一条。返回 True = 这条真的发了。"""
     if not problem:
         return False
+    label = problem.get("label", "打分进榜")
     with _cache_lock:
         if problem["date"] in _alerted_dates:
             return False
         _alerted_dates.add(problem["date"])
-    text = (f"{problem['date']} 打分进榜 {problem['ranked']}/{problem['pool']} 只"
-            f"（{problem['ratio'] * 100:.1f}%，下限 {problem['min_ratio'] * 100:.0f}%）\n"
-            "先查 scripts/qlib_update_bin.py 那条日线覆盖率读数：多半是行情迟到、面板那天留了空洞，"
-            "下一次增量会自动回补。\n这份名单只覆盖了部分市场，别当全市场结论用。")
+    head = (f"{problem['date']} {label} {problem['ranked']}/{problem['pool']} 只"
+            f"（{problem['ratio'] * 100:.1f}%，下限 {problem['min_ratio'] * 100:.0f}%）\n")
+    if "日线" in label:
+        text = head + ("面板那天大面积没柱子：先看 scripts/kline_spider.py 那轮的 "
+                       "success/skipped/failed（skipped 里混着「主源回 200 但没给数据」），"
+                       "再把缺的那几天增量回补进面板。\n"
+                       "行情没到齐时，主榜的人口闸门只会从少数有柱子的票里挑，榜上只剩几只＝缺数的必然结果，"
+                       "别当全市场结论用。")
+    else:
+        text = head + ("先查 scripts/qlib_update_bin.py 那条日线覆盖率读数：多半是行情迟到、面板那天留了空洞，"
+                       "下一次增量会自动回补。\n这份名单只覆盖了部分市场，别当全市场结论用。")
     try:
         _send_alert("qlib 打分覆盖异常", text)
     except Exception as exc:  # noqa: BLE001 - 告警发不出去也不能把榜单带崩
@@ -406,16 +452,20 @@ def day_ranking(refresh: bool = False, wait: bool = True) -> list[dict]:
         pool = score_pool(art)
         line = population_gate(art)
         chg: dict[str, float] = {}
+        gate_pool = len(pool)   # 闸门前的名单：行情薄日要用它做分母，见 bar_coverage_problem
+        bars: int | None = None
         if line is not None:
             # 筛在打分之前：臂只学过「今天涨过线」的那批票，把跌票喂给它就是在给它没学过的样本要答案
-            n_pool = len(pool)
             pct = pct_of_day(pool, date)
+            bars = sum(1 for v in pct.values() if v is not None)
             chg = {s: float(v) for s, v in pct.items() if v is not None and float(v) >= line}
             pool = [s for s in pool if s in chg]
             if not pool:
                 logger.warning("qlib 主榜 %s：今天没有符合人群的票（模型 %s 的口径=当日涨幅 ≥+%.1f%%，"
                                "名单 %d 只一只没过线），出空榜——这是口径的正常结果，不是缺数",
-                               date, art.run_id, line * 100, n_pool)
+                               date, art.run_id, line * 100, gate_pool)
+                # 但「一只都没有」也可能是那天压根没几根柱子：薄日该报还是得报
+                alert_ranking_coverage(bar_coverage_problem(date, bars, gate_pool))
                 return []
         pred, score_stats = score_frame(art, end=date, pool=pool)
         day = pd.Timestamp(date)
@@ -429,12 +479,22 @@ def day_ranking(refresh: bool = False, wait: bool = True) -> list[dict]:
         scored = len(tail)  # 护栏之前真正打到分的只数：覆盖率告警看的是它，不是剔过之后的数
         tail, guard = apply_guardrails(tail, *guardrail_flags(date, list(tail.index)))
         guard_stats = {k: v for k, v in guard.items() if k != "guard_notes"}
+        # 入场质量层：把「涨到头」的票拦下/降权，再按调整分重排。放在护栏之后，
+        # 两条护栏与它的判定互不干扰；关掉开关（QLIB_ENTRY_QUALITY=off）即逐位回到旧榜。
+        model_scores = tail.copy()
+        tail, quality = entry_quality.apply_entry_quality(tail, date)
+        quality_stats = {k: v for k, v in quality.items() if k != "quality_notes"}
+        # 当天新闻快评没赶上 ⇒ 退回 T-1 了，这件事必须说出来（不能静默用旧闻当今天用）
+        if quality_stats.get("quality_news_stale"):
+            alert_news_stale(date, quality_stats.get("quality_news_date", ""))
         total = len(tail)
         rows = [{
             "code": str(inst)[2:],
             "qlib_symbol": str(inst),
             "date": date,
-            "score_raw": float(raw),
+            # score_raw 是模型原始分；score_adjusted 才是质量层扣分后的分（页面排序用它）
+            "score_raw": float(model_scores[inst]),
+            "score_adjusted": float(raw),
             # score 是给页面排序用的 0~1 分位，用「整只票池里的位置」而不是「名单内的名次」，
             # 否则 topk 一改分位数就变，前后两批结果没法比
             "score": float((total - position) / total),
@@ -449,18 +509,30 @@ def day_ranking(refresh: bool = False, wait: bool = True) -> list[dict]:
             _cache["key"] = key
             _cache["rows"] = rows
             _cache["guard"] = {str(sym)[2:]: note for sym, note in guard["guard_notes"].items()}
-            _cache["stats"] = {**score_stats, **guard_stats, "scored_names": scored,
+            _cache["quality"] = dict(quality_stats)
+            _cache["quality_notes"] = dict(quality["quality_notes"])
+            _cache["stats"] = {**score_stats, **guard_stats, **quality_stats, "scored_names": scored,
                                "universe": total, "seconds": round(time.time() - started, 1),
-                               "gate": line, "population": len(pool)}
+                               "gate": line, "population": len(pool),
+                               "gate_pool": gate_pool, "panel_bars": bars}
         gate_note = ("" if line is None else
-                     f"；人群闸门 涨幅≥+{line * 100:.1f}%（{art.run_id} 自带口径）")
+                     f"；人群闸门 涨幅≥+{line * 100:.1f}%（{art.run_id} 自带口径，"
+                     f"名单 {gate_pool} 只里当日有日线 {bars} 只、过线 {len(pool)} 只）")
         logger.info("qlib 打分 %s：%d/%d 只进榜（因子不足 %d 行、整批无数据 %d 只；护栏挡下 %d 只："
-                    "薄流动 %d、拉升后阴跌 %d），耗时 %.1f 秒%s",
+                    "薄流动 %d、拉升后阴跌 %d；入场质量拦下 %d 只），耗时 %.1f 秒%s",
                     date, total, score_stats["pool"], score_stats["thin_rows"], score_stats["no_row"],
                     guard_stats["guard_dropped"], guard_stats["guard_thin"],
-                    guard_stats["guard_yao"], time.time() - started, gate_note)
-        # 分数照样返回（半市场的名单也比没有强），但「只剩半个市场」这件事必须自己说出口
-        alert_ranking_coverage(ranking_coverage_problem(date, scored, score_stats["pool"]))
+                    guard_stats["guard_yao"], quality_stats.get("quality_vetoed", 0),
+                    time.time() - started, gate_note)
+        # 分数照样返回（半市场的名单也比没有强），但「只剩半个市场」这件事必须自己说出口。
+        # 有闸门时两条读数一起看：闸门把分母缩到几只之后，「打分进榜 2/3」永远不响，
+        # 真正的缺口在闸门**前面**（2026-11-02 那天榜上只剩 2 只就是这么静默过去的）。
+        problems = [ranking_coverage_problem(date, scored, score_stats["pool"])]
+        if bars is not None:
+            problems.append(bar_coverage_problem(date, bars, gate_pool))
+        problems = [p for p in problems if p]
+        # 同一天只发一条（告警自带去重），发比例更差的那条——那才是原因所在
+        alert_ranking_coverage(min(problems, key=lambda p: p["ratio"]) if problems else None)
         return rows
 
 

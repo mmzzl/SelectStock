@@ -93,6 +93,18 @@ def create_app() -> FastAPI:
 
     # 托管无构建前端（若 frontend/static 存在）
     if FRONTEND_DIR.is_dir():
+        # index.html 必须 no-cache：无构建前端没有资源指纹，浏览器缓存旧 index
+        # 会加载不到新加的 js/pages/*.js（2026-11-03 影子账号菜单「页面不存在」就是这个）。
+        # js/css 等带文件内容 ETag，保持默认协商缓存即可。
+        from fastapi.responses import FileResponse
+
+        index_file = FRONTEND_DIR / "index.html"
+
+        def _index() -> FileResponse:
+            return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+
+        app.get("/")(lambda: _index())
+        app.get("/index.html")(lambda: _index())
         app.mount("/", StaticFiles(directory=str(FRONTEND_DIR), html=True), name="frontend")
 
     return app

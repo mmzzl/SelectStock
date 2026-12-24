@@ -47,6 +47,7 @@ import argparse
 import json
 import logging
 import math
+import subprocess
 import sys
 import time
 from datetime import datetime, timedelta, timezone
@@ -890,6 +891,36 @@ def save_status(status: dict) -> None:
     temp.replace(STATUS_FILE)
 
 
+def rebuild_rank() -> dict:
+    """采集/补抓把新分区写进盘后，立刻重算资金榜（幂等，整文件覆盖）。
+
+    为什么要挂在采集链路上：固定的 16:40 重算跑在「当天采集失败、夜里才补采成功」
+    之前，补采成功后没有第二个环节再重算，前端「截止日期」就停在昨天——2026-11-05
+    就是这样：16:30 采集因 DNS/接口故障整天没写，16:40 只算出 11-04，22:21 补采成功
+    后榜单再没人碰。build_fund_rank 只读分区、1 秒级，跟着采集跑一遍最省事。
+
+    重算失败只记日志，不改变采集本身的结果（采集是主链路，别被下游拖成失败）。
+    """
+    script = Path(__file__).resolve().parent / "build_fund_rank.py"
+    try:
+        proc = subprocess.run([sys.executable, str(script)], cwd=str(ROOT),
+                              capture_output=True, text=True, timeout=600)
+    except Exception as exc:  # noqa: BLE001 - 重算失败不能反过来把采集标成失败
+        logger.error("[rebuild] 资金榜重算未启动：%s", exc)
+        return {"ok": False, "error": str(exc)}
+    if proc.returncode != 0:
+        logger.error("[rebuild] 资金榜重算失败 rc=%s：%s", proc.returncode,
+                     (proc.stderr or proc.stdout or "").strip()[-500:])
+        return {"ok": False, "rc": proc.returncode}
+    try:
+        meta = json.loads((ROOT / "data" / "fund_rank" / "meta.json").read_text(encoding="utf-8"))
+    except Exception:  # noqa: BLE001 - 产物没写全就让下一次重算兜底
+        logger.warning("[rebuild] 资金榜已重算，但 meta.json 读不出来")
+        return {"ok": True}
+    logger.info("[rebuild] 资金榜已重算 as_of=%s", meta.get("as_of"))
+    return {"ok": True, "as_of": meta.get("as_of")}
+
+
 def run_self_check(days: int, *, repair_budget: int, repair_cursor: int,
                    repair_thin: bool = False, sleeper=time.sleep) -> tuple[dict, dict]:
     """近 N 个应有交易日的覆盖度，并把缺口交给有界补抓。
@@ -1078,6 +1109,15 @@ def main() -> None:
     summary["alert"] = maybe_alert(report, repair, status, today=today,
                                    enabled=not args.no_alert,
                                    dry_run=args.alert_dry_run)
+
+    # 只要有新分区落盘（当天采集成功 / 补抓补进了行 / 回补），就顺手重算榜单：
+    # 固定 16:40 那次重算追不上「采集失败、夜里补成功」的日子（2026-11-05 事故）。
+    wrote_new_rows = (bool((summary.get("daily") or {}).get("ok"))
+                      or bool((repair or {}).get("written"))
+                      or args.backfill > 0)
+    if not args.self_check and wrote_new_rows and args.only in (None, "daily"):
+        summary["rebuild"] = rebuild_rank()
+
     status["last"] = summary
     save_status(status)
     logger.info("[done] %s", json.dumps(summary, ensure_ascii=False, default=str))

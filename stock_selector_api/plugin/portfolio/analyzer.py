@@ -43,7 +43,8 @@ def analyze_holdings(holdings: list[dict], provider, quotes: dict | None = None)
         # 可信度（动作支持度）：有成本锚臂时问「会不会跌破成本×0.9 这条绝对线」（§50），
         # 缺成本/缺臂逐条回退「当日收盘−10%」档，再退上涨剧本档；模型缺失/核心特征不齐/ST
         # 时自动回 None，不进 suggestion
-        base.update(conviction.evaluate(row, action=base["action"], cost_price=cost))
+        base.update(conviction.evaluate(row, action=base["action"], cost_price=cost,
+                                        price=price))
         # 价格线由同一条 sell 表达式反算（见 stock_selector/backtest/rule_trigger.py），
         # 和上面的判定同内核，不会出现「理由是跌破均线、给出的价却对不上」
         base["sell_trigger_price"] = sell_trigger_price(row, rules["sell"], rules.get("sell_rules"))

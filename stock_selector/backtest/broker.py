@@ -18,6 +18,10 @@ class Position:
     shares: int = 0
     avg_price: float = 0.0
     cost: float = 0.0
+    # 最近一次买入/加仓发生在哪天、买进了多少股。A 股 T+1：这批股数在那天之前卖不掉。
+    # 存日期字符串而不是做日历加减——引擎每天只传一个日期，非交易日不会出现。
+    fresh_date: str = ""
+    fresh_shares: int = 0
 
 
 @dataclass
@@ -35,7 +39,7 @@ class Trade:
 
 
 class Broker:
-    """A股模拟账户：收盘价成交、T+1 资金、佣金最低5元、卖出印花税、整手100股。"""
+    """A股模拟账户：收盘价成交、T+1（资金到账 + 当天买的当天不能卖）、佣金最低5元、卖出印花税、整手100股。"""
 
     LOT = 100
 
@@ -104,6 +108,14 @@ class Broker:
             )
 
     # ---- 成交 ----
+    @staticmethod
+    def _mark_fresh(pos: Position, date: str, shares: int) -> None:
+        """记下「这批股数是哪天买进来的」，卖出时据此挡 T+1。"""
+        if pos.fresh_date == date:
+            pos.fresh_shares += shares
+        else:
+            pos.fresh_date, pos.fresh_shares = date, shares
+
     def buy(self, code: str, name: str, date: str, price: float, amount: float) -> int:
         """以目标金额买入，返回成交股数（100股整数倍）。"""
         shares = int(amount / price // self.LOT) * self.LOT
@@ -126,6 +138,7 @@ class Broker:
             pos.avg_price = pos.cost / new_shares
             pos.shares = new_shares
 
+        self._mark_fresh(self.positions[code], date, shares)
         self.cash -= total_need
         self.trades.append(Trade(code=code, name=name, side="buy", date=date,
                                  price=price, shares=shares, amount=gross, fee=fee))
@@ -148,6 +161,7 @@ class Broker:
         pos.cost += gross
         pos.shares += shares
         pos.avg_price = pos.cost / pos.shares
+        self._mark_fresh(pos, date, shares)
 
         self.cash -= total_need
         self.trades.append(Trade(code=code, name=name, side="add", date=date,
@@ -155,13 +169,21 @@ class Broker:
         return shares
 
     def sell(self, code: str, date: str, price: float, shares: Optional[int] = None) -> float:
-        """卖出，返回净到账（成交额-佣金-印花税），资金进 settling(T+1)。"""
+        """卖出，返回净到账（成交额-佣金-印花税），资金进 settling(T+1)。
+
+        持股侧同样讲 T+1：当天买进来的那批股数当天卖不掉（A 股硬规则）。
+        """
         pos = self.positions.get(code)
         if pos is None:
             raise KeyError(f"{code} 无持仓可卖")
         sell_shares = pos.shares if shares is None else shares
         if sell_shares > pos.shares or sell_shares <= 0:
             raise ValueError(f"{code} 卖出股数非法")
+
+        frozen = pos.fresh_shares if date == pos.fresh_date else 0
+        if sell_shares > pos.shares - frozen:
+            raise ValueError(f"{code} T+1 未到：当天买入的 {frozen} 股卖不掉，"
+                             f"可卖 {pos.shares - frozen} 股（共 {pos.shares} 股）")
 
         gross = sell_shares * price
         fee = self.commission(gross) + self.stamp_tax(gross)

@@ -110,6 +110,89 @@ def test_dip_detail_of_event_arm_keeps_same_day_exit():
     assert "≥+0.1" in d["params"]["population"]
 
 
+def test_rule_arm_exit_says_next_day_when_meta_has_first_sell_offset():
+    """臂 meta 里写了 `first_sell_offset` ⇒ 卖法那句话必须带上「最早次日（A 股 T+1）」，
+    并且不再声称当天能了结。这句话是给 App 看的，口径要从产物里读而不是写死。"""
+    from stock_selector_qlib import api
+
+    art = _art({"run_id": "batchH_r2",
+                "rule_spec": {"min_chg": 0.05, "max_gap": 0.0, "stop_pct": -0.05,
+                              "max_hold": 10, "first_sell_offset": 1}})
+    d = api.dip_detail(art)
+    assert "次日" in d["params"]["exit_rule"], d["params"]["exit_rule"]
+    assert "做不到" not in d["params"]["exit_rule"]
+    assert "收盘" in d["params"]["exit_rule"] and "止损" in d["params"]["exit_rule"]
+
+
+def test_rule_arm_exit_admits_when_meta_has_no_offset():
+    """线上 r1 的 meta 没这个键 = 它就是按「买入当天也能了结」的标签训出来的。
+    文案不能替它编一条合规的说法，要如实写明实盘做不到（§53 实测 60% 笔）。"""
+    from stock_selector_qlib import api
+
+    art = _art({"run_id": "batchH_r1",
+                "rule_spec": {"min_chg": 0.05, "max_gap": 0.0, "stop_pct": -0.05,
+                              "max_hold": 10}})
+    d = api.dip_detail(art)
+    assert "次日" not in d["params"]["exit_rule"], d["params"]["exit_rule"]
+    assert "做不到" in d["params"]["exit_rule"], d["params"]["exit_rule"]
+
+
+def test_rule_arm_history_comes_from_the_artifact():
+    """历史回放那几个数字必须从臂 meta 的 `readout` 里读，不能写死在代码里。
+
+    写死过一次的下场就是 §53：换了 T+1 标签，App 还在报「规则 +0.053%/笔、头 5 +0.335%、t +3.04」
+    那批当天可卖的旧数——那是假的。
+    """
+    from stock_selector_qlib import api
+
+    art = _art({"run_id": "batchH_r2",
+                "rule_spec": {"min_chg": 0.05, "max_gap": 0.0, "stop_pct": -0.05,
+                              "max_hold": 10, "first_sell_offset": 1},
+                "test_beg": "2024-01-01",
+                "readout": {"test_n": 13564, "test_days": 664, "rule_net": -0.00065,
+                            "hold_median": 1.0, "up_share": 0.5824,
+                            "head5": {"net": 0.00142, "paired_pp": 0.147, "t": 1.84}}})
+    note = api._dip_entry_levels(_row(), art)["level_note"]
+    assert "13,564 笔" in note and "664" in note, note
+    assert "-0.065%" in note.replace("−", "-") and "+0.142%" in note.replace("−", "-"), note
+    assert "t +1.84" in note, note
+    assert "0.335" not in note and "3.04" not in note, note
+
+
+def test_rule_arm_history_says_void_when_no_readout():
+    """老产物（r1）没有 `readout` ⇒ 宁可不给数，也要说明那批旧数已按作废口径不算。"""
+    from stock_selector_qlib import api
+
+    art = _art({"run_id": "batchH_r1",
+                "rule_spec": {"min_chg": 0.05, "max_gap": 0.0, "stop_pct": -0.05,
+                              "max_hold": 10}})
+    note = api._dip_entry_levels(_row(), art)["level_note"]
+    assert "作废" in note, note
+    assert "0.335" not in note and "0.053" not in note, note
+
+
+def test_rule_arm_exit_text_has_no_stray_space():
+    from stock_selector_qlib import api
+
+    art = _art({"run_id": "batchH_r2",
+                "rule_spec": {"min_chg": 0.05, "max_gap": 0.0, "stop_pct": -0.05,
+                              "max_hold": 10, "first_sell_offset": 1}})
+    assert "高过买入价就哪天卖" in api.arm_wording(art)["exit_rule"]
+
+
+def test_dip_row_note_carries_the_same_t_plus_one_wording():
+    """每行的价位块和榜说明必须同一句话：改一处漏一处就是 §45.7 那个分叉。"""
+    from stock_selector_qlib import api
+
+    art = _art({"run_id": "batchH_r2",
+                "rule_spec": {"min_chg": 0.05, "max_gap": 0.0, "stop_pct": -0.05,
+                              "max_hold": 10, "first_sell_offset": 1}})
+    note = api._dip_entry_levels(_row(), art)["level_note"]
+    assert "次日" in note, note
+    assert "做不到" not in note, note
+    assert "0.335" not in note and "3.04" not in note, note
+
+
 def test_dip_detail_is_what_the_endpoint_serves(monkeypatch):
     """`/api/strategy/detail` 不能继续发模块级写死的那份——那是换臂后最容易被忽略的口径分叉。"""
     from stock_selector_qlib import api, artifacts, serving

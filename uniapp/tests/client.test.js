@@ -162,6 +162,49 @@ test("续期失败才清会话：refresh 也 401 ⇒ 抛 UnauthorizedError 且�
   assert.equal(a.calls.filter((cfg) => !isRefresh(cfg)).length, 1, "续期没成功就不该再打业务接口");
 });
 
+test("续期遇网络故障：保留登录态、不清会话、不重放业务接口", async () => {
+  // 隧道抖动 / 冷启动 DNS 未通时，refresh 请求会 reject。旧实现 catch 后返回 null，
+  // 于是继续走 handle(401) → onUnauthorized → clearSession，一开 App 就被清登录态。
+  let cleared = false;
+  const a = {
+    calls: [],
+    request(cfg) {
+      this.calls.push(cfg);
+      return isRefresh(cfg) ? Promise.reject({ errMsg: "request:fail dns" }) : Promise.resolve(UNAUTH);
+    },
+  };
+  const c = createClient({
+    adapter: a, getToken: () => "T1", getRefreshToken: () => "R1",
+    onUnauthorized: () => { cleared = true; },
+  });
+  await assert.rejects(() => c.get("/api/v1/holdings"), (e) => /网络不可用/.test(e.message));
+  assert.equal(cleared, false, "网络问题不是会话失效，绝不能清 token");
+  assert.equal(a.calls.filter((cfg) => !isRefresh(cfg)).length, 1, "没拿到新 token 就不该重放");
+});
+
+test("上传 401：先续期再用新 token 重放，不清会话", async () => {
+  let cleared = false;
+  const a = {
+    calls: [],
+    request(cfg) { this.calls.push(cfg); return Promise.resolve(REFRESH_OK); },
+    upload(cfg) {
+      this.calls.push(cfg);
+      return Promise.resolve(cfg.header.Authorization === "Bearer T2"
+        ? { statusCode: 200, data: { code: 0, data: { total: 1 } } }
+        : UNAUTH);
+    },
+  };
+  const c = createClient({
+    adapter: a, getToken: () => "T1", getRefreshToken: () => "R1",
+    onUnauthorized: () => { cleared = true; },
+  });
+  const out = await c.upload("/api/v1/trades/import/preview", { filePath: "/tmp/a.csv" });
+  assert.deepEqual(out, { total: 1 });
+  assert.equal(cleared, false);
+  assert.equal(a.calls.filter((cfg) => cfg.url && isRefresh(cfg)).length, 1);
+  assert.equal(a.calls.at(-1).header.Authorization, "Bearer T2");
+});
+
 test("没存 refresh_token 时行为不变：一条额外请求都不发", async () => {
   let cleared = false;
   const a = scriptedAdapter(() => UNAUTH);

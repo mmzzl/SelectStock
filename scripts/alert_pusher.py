@@ -105,6 +105,18 @@ def resolve_webhook(channel: str, key: str = "", *, file=None, decrypt=None) -> 
     """
     if file is None or decrypt is None:
         sys.path.insert(0, str(BACKEND_DIR))
+        # 仓库根有个 config/ 目录（放 inputs.conf、规则真源），只要有人先 `import config`，
+        # 它就会以命名空间包的身份占住 sys.modules["config"]，之后 backend/config.py 永远
+        # 导不进来 —— 2026-11-12 实锤：当日 K 线缺口告警就是这样静默失败的
+        # （"cannot import name 'get_settings' from 'config'"），缺口没人知道。
+        # 这里把不符合 backend 路径的缓存模块清掉再导，属于防御性修正，不改正常路径。
+        for name in ("config", "core", "core.security"):
+            mod = sys.modules.get(name)
+            if mod is None:
+                continue
+            origin = getattr(mod, "__file__", None)
+            if origin is None or not str(origin).startswith(str(BACKEND_DIR)):
+                sys.modules.pop(name, None)
         from config import get_settings
         from core.security import decrypt_secret
         file = file or get_settings().notify_channels_file

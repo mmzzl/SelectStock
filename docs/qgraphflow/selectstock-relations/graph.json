@@ -1,0 +1,1275 @@
+{
+  "meta": {
+    "title": "SelectStock 仓库模块与依赖关系",
+    "diagramType": "architecture",
+    "locale": "zh-CN",
+    "sourceRef": "git:9bb26bd652b04cb327648b1f92f8d2ac6037bcbd; working-tree evidence (2026-11-28)",
+    "scope": "仓库级业务/工程模块与独立运行进程的聚合视图；覆盖 uni-app、FastAPI 主后端、3 个 HTTP 插件、数据脚本、两套 APScheduler、Celery、实时链路、影子交易、券商自动化及基础设施/外部依赖；不展开依赖目录、日志、报表、scripts_archive 与模块内部调用，不做服务探活。",
+    "notes": [
+      "relations 为仓库级聚合视图：8002/8003 合并为选股插件，APScheduler 两种运行形态合并为调度节点。",
+      "配置 inputs.conf 记载 quote-service、intraday-engine、alert-pusher、link-watchdog 自 2026-11-03 停用；未做运行时探活。",
+      "paper_watcher 是当前影子盘盯盘入口；broker/pipeline 默认 dry-run，recipe 未校准且仓库未发现独立执行器入口。",
+      "回测 worker 的 self 分支导入 scripts/backtest_main.py；该文件在当前工作树为删除状态，qlib 分支仍存在。",
+      "端口以 deploy/Supervisor 配置为准：API 8010、portfolio 8001、selector 8002、qlib 8003；源码默认端口不都一致。",
+      "数据存储节点聚合 MongoDB、Parquet、qlib bin/model、SQLite app.db 与 data/paper_book；不表示它们是同一数据库。"
+    ]
+  },
+  "nodes": [
+    {
+      "id": "uniapp-client",
+      "label": "uni-app 客户端",
+      "kind": "service",
+      "module": "client",
+      "source": {
+        "file": "uniapp/src/api/client.js",
+        "lineStart": 70,
+        "lineEnd": 150,
+        "symbol": "createClient",
+        "kind": "code"
+      },
+      "facts": [
+        "Vue/uni-app 移动端，通过 REST 调用主后端。",
+        "统一携带 Bearer token，并用 refresh_token 续期后重放一次失败请求。",
+        "GET 在网络异常时补一次重试；POST 不自动重试。"
+      ],
+      "position": {
+        "x": 32,
+        "y": 454
+      },
+      "size": {
+        "width": 290,
+        "height": 80
+      }
+    },
+    {
+      "id": "api-backend",
+      "label": "FastAPI 主后端",
+      "kind": "service",
+      "module": "backend",
+      "source": {
+        "file": "stock_selector_api/backend/main.py",
+        "lineStart": 65,
+        "lineEnd": 113,
+        "symbol": "create_app",
+        "kind": "code"
+      },
+      "facts": [
+        "Supervisor 端口 8010，单进程承载 API、WebSocket 与进程内 APScheduler。",
+        "编排选股、组合分析、回测、规则和流水线配置，并提供影子账只读接口。",
+        "默认持久化 SQLite app.db，可切换 MongoDB；维护规则、影子账和流水线真源。"
+      ],
+      "position": {
+        "x": 529,
+        "y": 342
+      },
+      "size": {
+        "width": 312,
+        "height": 304
+      }
+    },
+    {
+      "id": "portfolio-plugin",
+      "label": "组合分析插件",
+      "kind": "service",
+      "module": "plugins",
+      "source": {
+        "file": "stock_selector_api/plugin/server.py",
+        "lineStart": 28,
+        "lineEnd": 114,
+        "symbol": "app",
+        "kind": "code"
+      },
+      "facts": [
+        "独立 FastAPI 进程，Supervisor 端口 8001。",
+        "提供 analyze、quotes 与 pnl 接口。",
+        "日线优先读 Parquet，现价优先取腾讯行情并保留回退来源。"
+      ],
+      "position": {
+        "x": 2577.667,
+        "y": 605.5
+      },
+      "size": {
+        "width": 254,
+        "height": 112
+      }
+    },
+    {
+      "id": "selection-plugins",
+      "label": "选股插件（自建 / qlib）",
+      "kind": "service",
+      "module": "plugins",
+      "source": {
+        "file": "stock_selector_api/backend/config.py",
+        "lineStart": 90,
+        "lineEnd": 100,
+        "symbol": "selection_plugin_base_url",
+        "kind": "config"
+      },
+      "facts": [
+        "聚合同一选股契约的两个独立进程：stock_selector.api 端口 8002、stock_selector_qlib.api 端口 8003。",
+        "8002 通过策略插件、数据源与风控引擎产出结果；8003 读取 qlib 数据和模型产物。",
+        "主后端用 selector_url 在两者间切换；热门偏好榜默认关闭。"
+      ],
+      "position": {
+        "x": 2507,
+        "y": 1456.5
+      },
+      "size": {
+        "width": 360,
+        "height": 112
+      }
+    },
+    {
+      "id": "data-scripts",
+      "label": "数据与分析脚本",
+      "kind": "service",
+      "module": "data-pipeline",
+      "source": {
+        "file": "scripts/build_kline_features.py",
+        "lineStart": 149,
+        "lineEnd": 225,
+        "symbol": "process_code",
+        "kind": "code"
+      },
+      "facts": [
+        "聚合 K 线特征、资金流、板块热度、新闻抓取/LLM 解读、市场快照、qlib 数据与次日订单等脚本。",
+        "连接行情/公告/新闻/LLM 来源，并把结果写入 MongoDB、Parquet、qlib 或 data/paper_book。",
+        "nextday_order 生成 target.json，供当前影子盘 watcher 消费。"
+      ],
+      "position": {
+        "x": 1865,
+        "y": 429.5
+      },
+      "size": {
+        "width": 310,
+        "height": 208
+      }
+    },
+    {
+      "id": "scheduler",
+      "label": "调度器（根 / 后端 APScheduler）",
+      "kind": "service",
+      "module": "scheduler",
+      "source": {
+        "file": "scheduler/scheduler.py",
+        "lineStart": 209,
+        "lineEnd": 281,
+        "symbol": "SchedulerManager",
+        "kind": "code"
+      },
+      "facts": [
+        "聚合两种不同运行形态，不表示同一进程。",
+        "根 scheduler 读取 config/inputs.conf，以子进程执行 script:// 数据任务。",
+        "主后端进程内 scheduler 读取 backend/conf/inputs.conf，只执行 task:// 诊断与选股任务。"
+      ],
+      "position": {
+        "x": 1173,
+        "y": 480.5
+      },
+      "size": {
+        "width": 360,
+        "height": 106
+      }
+    },
+    {
+      "id": "celery-worker",
+      "label": "Celery 回测 Worker",
+      "kind": "service",
+      "module": "backtest",
+      "source": {
+        "file": "stock_selector_api/backend/tasks/backtest_tasks.py",
+        "lineStart": 85,
+        "lineEnd": 112,
+        "symbol": "run_backtest",
+        "kind": "code"
+      },
+      "facts": [
+        "独立 Supervisor 进程，并发 1，Redis db 3 作为 broker 与 result backend。",
+        "执行 qlib 回测，也可分派 self 回测。",
+        "当前工作树缺少 scripts/backtest_main.py，self 分支不可视为可用。"
+      ],
+      "position": {
+        "x": 2507,
+        "y": 1773.5
+      },
+      "size": {
+        "width": 360,
+        "height": 112
+      }
+    },
+    {
+      "id": "realtime-chain",
+      "label": "实时行情链路（已停用）",
+      "kind": "system",
+      "module": "realtime",
+      "source": {
+        "file": "scripts/intraday_engine.py",
+        "lineStart": 78,
+        "lineEnd": 180,
+        "symbol": "main",
+        "kind": "code"
+      },
+      "facts": [
+        "聚合 quote-service、intraday-engine、alert-pusher 与 link-watchdog。",
+        "设计路径为腾讯行情 → Redis Streams → 盘中决策/风控 → Mongo/Parquet → webhook。",
+        "部署配置 autostart=false，inputs.conf 记载自 2026-11-03 停用；本图未做运行时探活。"
+      ],
+      "position": {
+        "x": 2507,
+        "y": 1137.5
+      },
+      "size": {
+        "width": 360,
+        "height": 208
+      }
+    },
+    {
+      "id": "paper-trading",
+      "label": "影子交易盯盘与通知",
+      "kind": "service",
+      "module": "paper-trading",
+      "source": {
+        "file": "scripts/paper_watcher.py",
+        "lineStart": 681,
+        "lineEnd": 850,
+        "symbol": "main",
+        "kind": "code"
+      },
+      "facts": [
+        "paper_watcher 由 Supervisor 启用，每 5 秒轮询腾讯行情。",
+        "直接读写 data/paper_book 的 target、state、book.jsonl 与 exit_plans，不依赖 Redis。",
+        "卖出由 paper_exit_fill 撮合并立即写账；paper_notify 复用 webhook 通知。"
+      ],
+      "position": {
+        "x": 2534.75,
+        "y": 32
+      },
+      "size": {
+        "width": 323,
+        "height": 160
+      }
+    },
+    {
+      "id": "broker-automation",
+      "label": "券商 UI 自动化",
+      "kind": "system",
+      "module": "broker",
+      "source": {
+        "file": "stock_selector/broker/pipeline.py",
+        "lineStart": 752,
+        "lineEnd": 794,
+        "symbol": "build_daily_entry_pipeline",
+        "kind": "code"
+      },
+      "facts": [
+        "声明式买入流水线包含预检、持仓读取、下单、核验、观察、撤单/回读与报告。",
+        "默认 dry-run；真机应用要求 recipe 经 P0 校准且 KILL 文件不存在。",
+        "实盘路径通过 uiautomator2 操作 Android 券商 App；仓库未发现独立生产执行器入口。"
+      ],
+      "position": {
+        "x": 2555.75,
+        "y": 294
+      },
+      "size": {
+        "width": 295,
+        "height": 160
+      }
+    },
+    {
+      "id": "redis",
+      "label": "Redis",
+      "kind": "data",
+      "module": "infrastructure",
+      "source": {
+        "file": "stock_selector/realtime/bus.py",
+        "lineStart": 32,
+        "lineEnd": 55,
+        "symbol": "KEY_QUOTE",
+        "kind": "code"
+      },
+      "facts": [
+        "实时链路使用 db 5 的 rt:quote、rt:ticks、rt:decisions 与心跳/指标键。",
+        "Celery 使用 db 3 传递任务和结果。",
+        "主后端通过 Celery 客户端间接触达；客户端与影子盘 watcher 不直接访问 Redis。"
+      ],
+      "position": {
+        "x": 3199,
+        "y": 1646.5
+      },
+      "size": {
+        "width": 240,
+        "height": 160
+      }
+    },
+    {
+      "id": "storage",
+      "label": "持久化存储与本地真源",
+      "kind": "database",
+      "module": "infrastructure",
+      "source": {
+        "file": "stock_selector_api/backend/config.py",
+        "lineStart": 43,
+        "lineEnd": 49,
+        "symbol": "database_url",
+        "kind": "config"
+      },
+      "facts": [
+        "聚合 SQLite app.db、MongoDB、共享 Parquet、qlib bin/model 与 data/paper_book 文件。",
+        "承载用户/规则/任务状态、新闻/K 线/盘中决策、榜单特征、模型产物和影子账。",
+        "config/pipeline_active.json 是流水线唯一运行真源；KILL 与条件单文件属于券商安全真源。"
+      ],
+      "position": {
+        "x": 3199,
+        "y": 1010.5
+      },
+      "size": {
+        "width": 360,
+        "height": 496
+      }
+    },
+    {
+      "id": "external-services",
+      "label": "外部服务与设备",
+      "kind": "external",
+      "facts": [
+        "数据与行情：腾讯行情、东方财富新闻/资金流、巨潮公告、AKShare。",
+        "智能与通知：智谱 GLM、钉钉、企业微信 webhook。",
+        "交易设备：可选 Android 券商 App，仅 broker 实机路径使用。"
+      ],
+      "position": {
+        "x": 3199,
+        "y": 461.5
+      },
+      "size": {
+        "width": 331,
+        "height": 400
+      }
+    }
+  ],
+  "edges": [
+    {
+      "id": "client-backend-http",
+      "source": "uniapp-client",
+      "target": "api-backend",
+      "label": "REST API",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "uniapp/src/api/client.js",
+        "lineStart": 142,
+        "lineEnd": 150
+      },
+      "route": {
+        "via": [
+          {
+            "x": 334,
+            "y": 494
+          },
+          {
+            "x": 517,
+            "y": 494
+          }
+        ],
+        "labelAt": {
+          "x": 425.5,
+          "y": 494
+        }
+      }
+    },
+    {
+      "id": "backend-portfolio-http",
+      "source": "api-backend",
+      "target": "portfolio-plugin",
+      "label": "HTTP 组合分析 / 行情 / 盈亏",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/backend/services/portfolio_plugin.py",
+        "lineStart": 61,
+        "lineEnd": 67,
+        "symbol": "_http_analyze"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1149,
+            "y": 573.2
+          },
+          {
+            "x": 1149,
+            "y": 661.5
+          }
+        ],
+        "labelAt": {
+          "x": 1149,
+          "y": 625.51
+        }
+      }
+    },
+    {
+      "id": "backend-selection-http",
+      "source": "api-backend",
+      "target": "selection-plugins",
+      "label": "POST /api/selector/run",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/backend/services/selection_service.py",
+        "lineStart": 179,
+        "lineEnd": 184,
+        "symbol": "_http_run"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 821,
+            "y": 658
+          },
+          {
+            "x": 821,
+            "y": 1476.5
+          },
+          {
+            "x": 2495,
+            "y": 1476.5
+          }
+        ],
+        "labelAt": {
+          "x": 821,
+          "y": 1061.25
+        }
+      }
+    },
+    {
+      "id": "backend-scheduler-start",
+      "source": "api-backend",
+      "target": "scheduler",
+      "label": "启动进程内后端调度器",
+      "kind": "framework",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/backend/main.py",
+        "lineStart": 53,
+        "lineEnd": 56,
+        "symbol": "_init_scheduler"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 853,
+            "y": 533.5
+          },
+          {
+            "x": 1173,
+            "y": 533.5
+          }
+        ],
+        "labelAt": {
+          "x": 1047,
+          "y": 533.5
+        }
+      }
+    },
+    {
+      "id": "backend-celery-redis",
+      "source": "api-backend",
+      "target": "redis",
+      "label": "Celery 任务派发",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/backend/services/backtest_service.py",
+        "lineStart": 89,
+        "lineEnd": 92
+      },
+      "route": {
+        "via": [
+          {
+            "x": 685,
+            "y": 658
+          },
+          {
+            "x": 685,
+            "y": 1690.5
+          },
+          {
+            "x": 3187,
+            "y": 1690.5
+          }
+        ],
+        "labelAt": {
+          "x": 685,
+          "y": 1168.25
+        }
+      }
+    },
+    {
+      "id": "backend-storage-state",
+      "source": "api-backend",
+      "target": "storage",
+      "label": "SQLite/Mongo 状态与规则",
+      "kind": "data",
+      "evidence": "config",
+      "site": {
+        "file": "stock_selector_api/backend/config.py",
+        "lineStart": 43,
+        "lineEnd": 49,
+        "symbol": "database_url"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 853,
+            "y": 626
+          },
+          {
+            "x": 853,
+            "y": 1032.5
+          },
+          {
+            "x": 3199,
+            "y": 1032.5
+          }
+        ],
+        "labelAt": {
+          "x": 2327,
+          "y": 1032.5
+        }
+      }
+    },
+    {
+      "id": "backend-broker-pipeline",
+      "source": "api-backend",
+      "target": "broker-automation",
+      "label": "流水线校验 / dry-run / 应用",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/backend/services/pipeline_service.py",
+        "lineStart": 287,
+        "lineEnd": 356,
+        "symbol": "apply_definition"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 853,
+            "y": 374
+          },
+          {
+            "x": 2543.75,
+            "y": 374
+          }
+        ],
+        "labelAt": {
+          "x": 1917.885,
+          "y": 374
+        }
+      }
+    },
+    {
+      "id": "scheduler-scripts-run",
+      "source": "scheduler",
+      "target": "data-scripts",
+      "label": "subprocess 执行 script:// 任务",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "scheduler/scheduler.py",
+        "lineStart": 276,
+        "lineEnd": 281,
+        "symbol": "_execute_task"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 1545,
+            "y": 545.5
+          },
+          {
+            "x": 1853,
+            "y": 545.5
+          }
+        ],
+        "labelAt": {
+          "x": 1699,
+          "y": 545.5
+        }
+      }
+    },
+    {
+      "id": "scripts-market-external",
+      "source": "data-scripts",
+      "target": "external-services",
+      "label": "东财新闻采集",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/news_spider.py",
+        "lineStart": 40,
+        "lineEnd": 50,
+        "symbol": "send_request"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2187,
+            "y": 583.9
+          },
+          {
+            "x": 2187,
+            "y": 570.7
+          },
+          {
+            "x": 3198,
+            "y": 570.7
+          },
+          {
+            "x": 3198,
+            "y": 557.5
+          }
+        ],
+        "labelAt": {
+          "x": 2507,
+          "y": 570.7
+        }
+      }
+    },
+    {
+      "id": "scripts-llm-external",
+      "source": "data-scripts",
+      "target": "external-services",
+      "label": "智谱 GLM 解读",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/news/analyze.py",
+        "lineStart": 86,
+        "lineEnd": 115,
+        "symbol": "chat_completion"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2187,
+            "y": 533.5
+          },
+          {
+            "x": 3199,
+            "y": 533.5
+          }
+        ],
+        "labelAt": {
+          "x": 3012.4736000000003,
+          "y": 533.5
+        }
+      }
+    },
+    {
+      "id": "scripts-storage-features",
+      "source": "data-scripts",
+      "target": "storage",
+      "label": "Mongo → Parquet 特征",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/build_kline_features.py",
+        "lineStart": 195,
+        "lineEnd": 225,
+        "symbol": "write_df"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2155,
+            "y": 649.5
+          },
+          {
+            "x": 2155,
+            "y": 1000.5
+          },
+          {
+            "x": 3231,
+            "y": 1000.5
+          }
+        ],
+        "labelAt": {
+          "x": 2155,
+          "y": 819
+        }
+      }
+    },
+    {
+      "id": "scripts-paper-target",
+      "source": "data-scripts",
+      "target": "paper-trading",
+      "label": "写入 target.json 订单计划",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/nextday_order.py",
+        "lineStart": 228,
+        "lineEnd": 244
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2155,
+            "y": 417.5
+          },
+          {
+            "x": 2155,
+            "y": 172
+          },
+          {
+            "x": 2522.75,
+            "y": 172
+          }
+        ],
+        "labelAt": {
+          "x": 2155,
+          "y": 296.25
+        }
+      }
+    },
+    {
+      "id": "portfolio-storage-parquet",
+      "source": "portfolio-plugin",
+      "target": "storage",
+      "label": "读取日线 Parquet",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/plugin/portfolio/provider.py",
+        "lineStart": 47,
+        "lineEnd": 57
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2811.667,
+            "y": 729.5
+          },
+          {
+            "x": 2811.667,
+            "y": 1122.9
+          },
+          {
+            "x": 3199,
+            "y": 1122.9
+          }
+        ],
+        "labelAt": {
+          "x": 2811.667,
+          "y": 920.2
+        }
+      }
+    },
+    {
+      "id": "portfolio-external-quotes",
+      "source": "portfolio-plugin",
+      "target": "external-services",
+      "label": "腾讯现价 / AKShare 回退",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/plugin/portfolio/pricing.py",
+        "lineStart": 100,
+        "lineEnd": 123,
+        "symbol": "live_quotes"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2843.667,
+            "y": 661.5
+          },
+          {
+            "x": 3187,
+            "y": 661.5
+          }
+        ],
+        "labelAt": {
+          "x": 3015.3334999999997,
+          "y": 661.5
+        }
+      }
+    },
+    {
+      "id": "selection-storage-self-parquet",
+      "source": "selection-plugins",
+      "target": "storage",
+      "label": "自建选股读取 Parquet",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/datasource/parquet_source.py",
+        "lineStart": 66,
+        "lineEnd": 74,
+        "symbol": "get_kline"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2879,
+            "y": 1536.5
+          },
+          {
+            "x": 3231,
+            "y": 1536.5
+          },
+          {
+            "x": 3231,
+            "y": 1516.5
+          }
+        ],
+        "labelAt": {
+          "x": 3049,
+          "y": 1536.5
+        }
+      }
+    },
+    {
+      "id": "selection-storage-qlib",
+      "source": "selection-plugins",
+      "target": "storage",
+      "label": "qlib 特征 / bin / 模型产物",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_qlib/serving.py",
+        "lineStart": 201,
+        "lineEnd": 232,
+        "symbol": "score_frame"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2879,
+            "y": 1476.5
+          },
+          {
+            "x": 3198,
+            "y": 1476.5
+          }
+        ],
+        "labelAt": {
+          "x": 3039,
+          "y": 1476.5
+        }
+      }
+    },
+    {
+      "id": "worker-redis-consume",
+      "source": "celery-worker",
+      "target": "redis",
+      "label": "消费任务 / 写回结果",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_api/backend/celery_app.py",
+        "lineStart": 12,
+        "lineEnd": 17,
+        "symbol": "celery_app"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2879,
+            "y": 1829.5
+          },
+          {
+            "x": 3219,
+            "y": 1829.5
+          },
+          {
+            "x": 3219,
+            "y": 1818.5
+          }
+        ],
+        "labelAt": {
+          "x": 3043,
+          "y": 1829.5
+        }
+      }
+    },
+    {
+      "id": "worker-storage-qlib",
+      "source": "celery-worker",
+      "target": "storage",
+      "label": "qlib 数据 / 模型 / 回测输出",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector_qlib/backtest.py",
+        "lineStart": 73,
+        "lineEnd": 115,
+        "symbol": "run_qlib_backtest"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2879,
+            "y": 1853.5
+          },
+          {
+            "x": 3467.8,
+            "y": 1853.5
+          },
+          {
+            "x": 3467.8,
+            "y": 1516.5
+          }
+        ],
+        "labelAt": {
+          "x": 3467.8,
+          "y": 1607.49
+        }
+      }
+    },
+    {
+      "id": "realtime-external-quotes",
+      "source": "realtime-chain",
+      "target": "external-services",
+      "label": "腾讯轮询行情",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/realtime/poller.py",
+        "lineStart": 124,
+        "lineEnd": 168
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2711,
+            "y": 1125.5
+          },
+          {
+            "x": 2711,
+            "y": 769.5
+          },
+          {
+            "x": 3198,
+            "y": 769.5
+          }
+        ],
+        "labelAt": {
+          "x": 2962.1495999999997,
+          "y": 769.5
+        }
+      }
+    },
+    {
+      "id": "realtime-redis-stream",
+      "source": "realtime-chain",
+      "target": "redis",
+      "label": "quote / tick / decision / 心跳",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/intraday/engine.py",
+        "lineStart": 197,
+        "lineEnd": 261
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2495,
+            "y": 1325.5
+          },
+          {
+            "x": 2495,
+            "y": 1666.5
+          },
+          {
+            "x": 3187,
+            "y": 1666.5
+          }
+        ],
+        "labelAt": {
+          "x": 2847,
+          "y": 1666.5
+        }
+      }
+    },
+    {
+      "id": "realtime-storage-decisions",
+      "source": "realtime-chain",
+      "target": "storage",
+      "label": "盘中决策 Parquet / Mongo",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/intraday/store.py",
+        "lineStart": 66,
+        "lineEnd": 127,
+        "symbol": "append_mongo"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2879,
+            "y": 1253.5
+          },
+          {
+            "x": 3198,
+            "y": 1253.5
+          }
+        ],
+        "labelAt": {
+          "x": 3039,
+          "y": 1253.5
+        }
+      }
+    },
+    {
+      "id": "realtime-external-alerts",
+      "source": "realtime-chain",
+      "target": "external-services",
+      "label": "钉钉 / 企业微信告警",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/alert_pusher.py",
+        "lineStart": 146,
+        "lineEnd": 166,
+        "symbol": "send"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2879,
+            "y": 1157.5
+          },
+          {
+            "x": 3198,
+            "y": 1157.5
+          },
+          {
+            "x": 3198,
+            "y": 841.5
+          }
+        ],
+        "labelAt": {
+          "x": 3032.5,
+          "y": 1157.5
+        }
+      }
+    },
+    {
+      "id": "paper-external-quotes",
+      "source": "paper-trading",
+      "target": "external-services",
+      "label": "腾讯行情轮询",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/paper_watcher.py",
+        "lineStart": 198,
+        "lineEnd": 205,
+        "symbol": "fetch_quote"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 3255,
+            "y": 172
+          },
+          {
+            "x": 3255,
+            "y": 449.5
+          },
+          {
+            "x": 3277.2,
+            "y": 449.5
+          }
+        ],
+        "labelAt": {
+          "x": 3056.375,
+          "y": 172
+        }
+      }
+    },
+    {
+      "id": "paper-external-notify",
+      "source": "paper-trading",
+      "target": "external-services",
+      "label": "影子盘 webhook 通知",
+      "kind": "request",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/paper_notify.py",
+        "lineStart": 308,
+        "lineEnd": 312,
+        "symbol": "_default_send"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2869.75,
+            "y": 136
+          },
+          {
+            "x": 3364.5,
+            "y": 136
+          },
+          {
+            "x": 3364.5,
+            "y": 449.5
+          }
+        ],
+        "labelAt": {
+          "x": 3364.5,
+          "y": 294.25
+        }
+      }
+    },
+    {
+      "id": "paper-storage-ledger",
+      "source": "paper-trading",
+      "target": "storage",
+      "label": "target / state / book.jsonl / exit_plans",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "scripts/paper_watcher.py",
+        "lineStart": 115,
+        "lineEnd": 120
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2869.75,
+            "y": 76
+          },
+          {
+            "x": 3729,
+            "y": 76
+          },
+          {
+            "x": 3729,
+            "y": 1000.5
+          },
+          {
+            "x": 3467.8,
+            "y": 1000.5
+          }
+        ],
+        "labelAt": {
+          "x": 3729,
+          "y": 533.75
+        }
+      }
+    },
+    {
+      "id": "broker-storage-pipeline",
+      "source": "broker-automation",
+      "target": "storage",
+      "label": "加载 pipeline_active.json",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/broker/pipeline.py",
+        "lineStart": 509,
+        "lineEnd": 524,
+        "symbol": "load_active"
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2862.75,
+            "y": 374
+          },
+          {
+            "x": 4030.5,
+            "y": 374
+          },
+          {
+            "x": 4030.5,
+            "y": 1122.9
+          },
+          {
+            "x": 3560,
+            "y": 1122.9
+          }
+        ],
+        "labelAt": {
+          "x": 4030.5,
+          "y": 748.45
+        }
+      }
+    },
+    {
+      "id": "broker-storage-guards",
+      "source": "broker-automation",
+      "target": "storage",
+      "label": "条件单 JSON / KILL",
+      "kind": "data",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/broker/trading.py",
+        "lineStart": 56,
+        "lineEnd": 57
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2862.75,
+            "y": 410
+          },
+          {
+            "x": 3560,
+            "y": 410
+          },
+          {
+            "x": 3560,
+            "y": 1032.5
+          }
+        ],
+        "labelAt": {
+          "x": 3560,
+          "y": 900.51
+        }
+      }
+    },
+    {
+      "id": "broker-external-android",
+      "source": "broker-automation",
+      "target": "external-services",
+      "label": "可选：Android 券商 App UI 操作",
+      "kind": "optional",
+      "evidence": "source",
+      "site": {
+        "file": "stock_selector/broker/trading.py",
+        "lineStart": 337,
+        "lineEnd": 370
+      },
+      "route": {
+        "via": [
+          {
+            "x": 2862.75,
+            "y": 434
+          },
+          {
+            "x": 3219,
+            "y": 434
+          },
+          {
+            "x": 3219,
+            "y": 460.5
+          }
+        ],
+        "labelAt": {
+          "x": 3032.99,
+          "y": 434
+        }
+      }
+    }
+  ],
+  "layout": {
+    "direction": "right",
+    "version": "templates-v4-clearance-compact-elkjs-0.11.0",
+    "strategy": "layered-3"
+  }
+}

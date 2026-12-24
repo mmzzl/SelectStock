@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field
 from stock_selector.features import chips
 from stock_selector.features.base_columns import is_limit_up
 from stock_selector.models.result import SelectResult
-from stock_selector_qlib import artifacts, pref, serving
+from stock_selector_qlib import artifacts, entry_quality, pref, serving
 
 logger = logging.getLogger("qlib_plugin")
 
@@ -101,6 +101,59 @@ _CROSS_SECTION_DESC = ("qlib Alpha158 因子 + LightGBM：预测未来 N 日横�
                        "（N 随线上模型 label，见 params.label_horizon）")
 
 
+def _rule_exit_text(spec: dict, *, over: str = "买入价") -> str:
+    """低吸持有臂的卖法一句话——**买入当天能不能卖，跟着臂自己的 meta 走**。
+
+    §53 实测线上那批标签有 60% 是在买入当天了结的，A 股 T+1 做不到。产物里没写
+    `first_sell_offset` 的（batchH_r1 及更早）就是按当天可卖训出来的，文案必须如实带上
+    「实盘做不到」，不能替它编一条合规的说法；重训后的臂写了 1，这句话自动换成「最早次日」。
+    """
+    stop = float(spec.get("stop_pct", -0.05)) * 100
+    hold = int(spec.get("max_hold", 10))
+    sell = f"哪天收盘价高过{over}就哪天卖"
+    tail = f"；一直不涨则跌 {abs(stop):.0f}% 止损；最多持 {hold} 个交易日"
+    if int(spec.get("first_sell_offset", 0)) >= 1:
+        return f"买入后最早次日起才卖（A 股 T+1）：{sell}{tail}"
+    return f"{sell}{tail}（买入当天也算，而 A 股 T+1 当天卖不掉 ⇒ 本臂历史读数实盘做不到）"
+
+
+def is_fwd_rank(art) -> bool:
+    """标签是「T+1 开盘买持 h 日、当日横截面排名」的前瞻收益臂（batchFwd_*）。
+
+    这类臂的卖法是固定持 h 日，不是 r1 的「哪天收盘高过买价哪天卖」——文案
+    必须分开，不能拿旧臂那套"低吸持有/止损"去描述它（§45.7 换臂忘改的坑）。
+    """
+    meta = getattr(art, "meta", None) or {}
+    spec = meta.get("rule_spec") or meta.get("event_spec") or {}
+    return str(spec.get("label_kind", "")) == "fwd_rank"
+
+
+def _rule_history(meta: dict) -> str:
+    """历史回放那几个数**从产物自己的 `readout` 里读**——写死在代码里过一次，
+    换标签时就把假数留在 App 上（§53：T+1 修正后 +0.335%/笔那批已作废）。"""
+    ro = meta.get("readout") or {}
+    if not ro:
+        return ("历史回放：本臂产物未随带读数 ⇒ 这里不给数字"
+                "（旧那批按「买入当天也能了结」算出来的读数已作废，重训后才有效）")
+    h5 = ro.get("head5") or {}
+    beg = meta.get("test_beg") or "样本外"
+    cost = float((meta.get("rule_spec") or {}).get("cost", 0.002)) * 100
+    # 前瞻排名臂的 readout 没有规则本身那几个字段（它不按止损止盈规则出场）
+    if str((meta.get("rule_spec") or {}).get("label_kind", "")) == "fwd_rank":
+        h = int((meta.get("rule_spec") or {}).get("horizon", 5))
+        base = (ro.get("base") or {}).get("net", 0)
+        return (f"历史回放（本臂样本外 {beg} 起，{int(ro.get('test_n', 0)):,} 笔/"
+                f"{int(ro.get('test_days', 0))} 日，T+1 开盘买持 {h} 日、扣双边 {cost:.2f}%）："
+                f"同日全体 {base * 100:+.3f}%/笔，模型同日头 5 {h5.get('net', 0) * 100:+.3f}%/笔、"
+                f"配对 {h5.get('paired_pp', 0):+.3f}pp、t {h5.get('t', 0):+.2f}")
+    return (f"历史回放（本臂样本外 {beg}→今，{int(ro['test_n']):,} 笔事件/"
+            f"{int(ro['test_days'])} 日，扣双边 {cost:.2f}%）："
+            f"规则本身 {ro['rule_net'] * 100:+.3f}%/笔、涨到出场占 "
+            f"{ro.get('up_share', 0) * 100:.1f}%、持有中位 {ro.get('hold_median', 0):.0f} 天；"
+            f"模型同日头 5 {h5.get('net', 0) * 100:+.3f}%/笔、"
+            f"配对 {h5.get('paired_pp', 0):+.3f}pp、t {h5.get('t', 0):+.2f}")
+
+
 def arm_wording(art) -> dict:
     """这条臂自己的说法：人口闸门、买法、卖法、榜名。
 
@@ -113,19 +166,21 @@ def arm_wording(art) -> dict:
     spec = rule or meta.get("event_spec") or {}
     min_chg = float(spec.get("min_chg", serving.DIP_MIN_CHG))
     kind = "rule" if rule else ("event" if meta.get("event_spec") else "")
+    fwd = is_fwd_rank(art)
+    h = int(spec.get("horizon", 5))
     out = {
         "kind": kind,
-        "label": {"rule": "低吸持有", "event": "低开买入"}.get(kind, ""),
+        "label": "前瞻收益排名" if fwd else {"rule": "低吸持有", "event": "低开买入"}.get(kind, ""),
         "min_chg": min_chg,
         "population": f"当日收盘涨幅 ≥+{min_chg * 100:.1f}%（与本臂训练人群同一条）",
         "entry_rule": "明开 ≤ 今收 才买（低开即触发），按开盘价成交、开盘高于今收不追",
         "invalid_rule": "不设失效线：开盘跌到任何位置都按规则价挂单（涨跌停不挡单）",
     }
-    if rule:
-        stop = float(spec.get("stop_pct", -0.05)) * 100
-        hold = int(spec.get("max_hold", 10))
-        out["exit_rule"] = (f"哪天收盘价高过买入价就哪天卖；一直不涨则跌 {abs(stop):.0f}% 止损；"
-                            f"最多持 {hold} 个交易日")
+    if fwd:
+        out["exit_rule"] = (f"T+1 开盘买入后固定持有 {h} 个交易日，第 {h} 日收盘卖出"
+                            f"（合规 T+1，不设止损、不提前卖）")
+    elif rule:
+        out["exit_rule"] = _rule_exit_text(spec)
     else:
         out["exit_rule"] = "涨了就卖、收盘无条件出"
     return out
@@ -365,15 +420,14 @@ def _dip_entry_levels(row: dict, art=None) -> dict:
         return {"buy_ref_price": None, "sell_target_price": None, "buy_invalid_price": None,
                 "level_note": "收盘价或当日涨幅缺数，价位判不出（不是「没有价」）"}
     buy = round(float(price), 2)
-    if serving.arm_kind(art) == "rule":
-        spec = serving.arm_spec(art)
-        stop = float(spec.get("stop_pct", -0.05)) * 100
-        hold = int(spec.get("max_hold", 10))
-        exit_rule = (f"买入后哪天收盘价高过 {buy} 就哪天卖；一直不涨则跌 {abs(stop):.0f}% 止损；"
-                     f"最多持 {hold} 个交易日")
-        history = ("历史回放（本臂样本外 2024-01→2026-10-16，13,566 笔事件/665 日）："
-                   "规则本身扣费 +0.053%/笔、胜率 64.9%；模型同日头 5 扣费 +0.335%/笔、"
-                   "配对 +0.176pp、t +3.04")
+    if is_fwd_rank(art):
+        h = int((serving.arm_spec(art) or {}).get("horizon", 5))
+        exit_rule = f"T+1 开盘买入后固定持有 {h} 个交易日、第 {h} 日收盘卖（合规 T+1，无止损不提前卖）"
+        history = _rule_history(getattr(art, "meta", None) or {})
+    elif serving.arm_kind(art) == "rule":
+        meta = getattr(art, "meta", None) or {}
+        exit_rule = _rule_exit_text(serving.arm_spec(art), over=str(buy))
+        history = _rule_history(meta)
     else:
         exit_rule = "买入后涨了就卖，收盘无条件出"
         history = ("历史回放（事件臂样本外 2024-01→2026-10-16，14.3 万笔事件/671 日）："
@@ -390,6 +444,9 @@ def _dip_entry_levels(row: dict, art=None) -> dict:
 
 def arm_signal(art) -> str:
     """臂榜的 signal：两条臂卖法不同，话也不能说成同一句。"""
+    if is_fwd_rank(art):
+        h = int((serving.arm_spec(art) or {}).get("horizon", 5))
+        return f"前瞻收益排名：今天这批上涨票里，明天低开买入并持有 {h} 日相对最强的排在前面"
     if serving.arm_kind(art) == "rule":
         return "低吸持有：明天低开买入、哪天收盘高过买价哪天卖的期望收益排名"
     return "明天低开买入的期望收益排名"
@@ -409,6 +466,7 @@ def _model_rows(art, rows: list[dict], board_slice: bool = False,
     # 主榜说的主语就从「全市场谁最强」换成「今天这批上涨票里买哪只」——文案必须跟着换。
     gate = bool(serving.arm_spec(art))
     arm_main = gate and not board_slice and not dip_slice
+    quality_notes = serving.quality_notes() if arm_main else {}
     signal = f"预期{h}日收益排名" if h else "预期收益排名"
     if board_slice:
         signal = f"板后低吸·{signal}"
@@ -436,6 +494,19 @@ def _model_rows(art, rows: list[dict], board_slice: bool = False,
         if blocked_top:
             reason += (f"；原始第 1 的 {blocked_top['code']} 被"
                        f"{blocked_top['reason']}挡下")
+        if quality_notes:
+            sample = "、".join(f"{code}:{note['reason']}"
+                              for code, note in list(quality_notes.items())[:2])
+            reason += f"；入场质量层拦下 {len(quality_notes)} 只过热/利空票（{sample}）"
+        # 当日涨幅过高只软扣不硬拦：算出来的调整分低于原始分就点一句，让页面看得到代价
+        score_raw = row.get("score_raw")
+        score_adj = row.get("score_adjusted")
+        rank_chg = row.get("chg")
+        if (arm_main and score_raw is not None and score_adj is not None
+                and score_adj < score_raw - 1e-9
+                and rank_chg is not None and float(rank_chg) * 100 >= entry_quality.PCT_FROM):
+            reason += (f"；当日涨 {float(rank_chg) * 100:.1f}% 偏高按过热情景扣分，"
+                       f"原始分 {score_raw:.4f}→调整分 {score_adj:.4f}")
         dip = _dip_levels(row, pcts.get(row["qlib_symbol"]))
         if dip:
             reason += f"；价位块为板后低吸规则价（今日涨停 {pcts.get(row['qlib_symbol']) * 100:.1f}%）"
@@ -457,8 +528,10 @@ def _model_rows(art, rows: list[dict], board_slice: bool = False,
             extra={
                 "qlib_symbol": row["qlib_symbol"],
                 "score_raw": round(row["score_raw"], 6),
+                "score_adjusted": round(row.get("score_adjusted", row["score_raw"]), 6),
                 "raw_rank": raw_rank,
                 "guard_blocked_top": blocked_top,
+                "quality_blocked": quality_notes,
                 "model_id": art.run_id,
                 "universe": row["universe"],
                 "feature_count": art.meta.get("feature_count"),

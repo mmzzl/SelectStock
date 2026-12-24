@@ -10,6 +10,7 @@ BACKEND_DIR = Path(__file__).resolve().parent
 # 仓库根：回测内核、data/stock_kline、data/rules 都挂在这里
 REPO_ROOT = BACKEND_DIR.parent.parent
 RULES_DIR = (REPO_ROOT / "data" / "rules").as_posix()
+CONFIG_DIR = (REPO_ROOT / "config").as_posix()
 
 
 class Settings(BaseSettings):
@@ -130,6 +131,8 @@ class Settings(BaseSettings):
     ruleset_task_name: str = "ruleset.replay"  # worker 侧全市场回放任务名
     active_rules_file: str = f"{RULES_DIR}/active.json"
     ruleset_posterior_file: str = f"{RULES_DIR}/active_posterior.json"
+    # 自动化交易流水线真源：后台 apply 原子写，执行器每轮只读（与 active.json 同构）
+    pipeline_active_file: str = f"{CONFIG_DIR}/pipeline_active.json"
     # 回放分块票数：250 票 ≈ 120MB float64，机器上同时跑着线上服务，别放大分块
     # （2026-10-16 全量 27 块实测约 29 秒，不是小时级任务）
     ruleset_replay_block: int = 250

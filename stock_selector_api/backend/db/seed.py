@@ -42,6 +42,13 @@ INIT_PERMISSIONS = [
     {"code": "rule_set:update", "name": "修改规则集", "module": "backtest"},
     {"code": "rule_set:delete", "name": "删除规则集", "module": "backtest"},
     {"code": "rule_set:apply", "name": "应用规则集", "module": "backtest"},
+    # 自动化交易流水线（超管专属：编排 step → 试运行 → 应用写真源；应用需当前密码二次确认）
+    {"code": "pipeline:list", "name": "流水线查看", "module": "backtest"},
+    {"code": "pipeline:create", "name": "新建流水线", "module": "backtest"},
+    {"code": "pipeline:update", "name": "修改流水线", "module": "backtest"},
+    {"code": "pipeline:delete", "name": "删除流水线", "module": "backtest"},
+    {"code": "pipeline:dry_run", "name": "试运行流水线", "module": "backtest"},
+    {"code": "pipeline:apply", "name": "应用流水线", "module": "backtest"},
     # 逐笔盈亏扫描（scripts/profit_scan.py 的预计算结果，只读）
     {"code": "profit_scan:list", "name": "逐笔盈亏扫描查看", "module": "backtest"},
     # 设备模块（示例）
@@ -57,6 +64,7 @@ INIT_MENUS = [
     {"id": "m_dashboard", "name": "工作台", "menu_type": "menu", "path": "#/dashboard", "icon": "home", "parent_id": "", "sort_order": 1, "permission_code": "", "is_visible": True},
     {"id": "m_backtest", "name": "回测", "menu_type": "menu", "path": "#/backtest", "icon": "chart", "parent_id": "", "sort_order": 3, "permission_code": "backtest:list", "is_visible": True},
     {"id": "m_rule_set", "name": "规则集", "menu_type": "menu", "path": "#/rulesets", "icon": "filter", "parent_id": "", "sort_order": 4, "permission_code": "rule_set:list", "is_visible": True},
+    {"id": "m_pipeline", "name": "交易流水线", "menu_type": "menu", "path": "#/pipelines", "icon": "code", "parent_id": "", "sort_order": 6, "permission_code": "pipeline:list", "is_visible": True},
     {"id": "m_profit_scan", "name": "逐笔盈亏", "menu_type": "menu", "path": "#/profit-scans", "icon": "coin", "parent_id": "", "sort_order": 5, "permission_code": "profit_scan:list", "is_visible": True},
     {"id": "m_device", "name": "资产管理", "menu_type": "dir", "path": "", "icon": "server", "parent_id": "", "sort_order": 2, "permission_code": "", "is_visible": True},
     {"id": "m_sys", "name": "系统管理", "menu_type": "dir", "path": "", "icon": "setting", "parent_id": "", "sort_order": 99, "permission_code": "", "is_visible": True},

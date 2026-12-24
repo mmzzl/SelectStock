@@ -4,6 +4,10 @@
 人口 今收涨幅 ≥+5% ∩ 次日开盘低于今收 ⇒ **开盘价买入**；之后哪天收盘 > 买入价就哪天卖，
 跌 5% 触及即按 买入价×0.95 卖；持有上限 10 个交易日（我替他补的数，`--max-hold` 可改）。
 
+卖出**从买入次日起判**（`--first-sell`，默认 1）：A 股 T+1，买入当天卖不掉。§53 实测这条
+没挡 ⇒ batchH_r1 的标签有 60% 笔按当日了结结算，那套读数（§45/§47）在实盘口径上偏高，
+换口径重训的新产物走 `--out-name batchH_r2`，线上那臂在他点头前不动。
+
 与 batchG_evt（§44，已上线的低开榜）的**唯一**区别是标签：那一臂只量「明开→明收」一条腿，
 本臂量**按他的规则走完这笔交易**的收益（路径依赖 ⇒ qlib 表达式写不出来，逐笔走日线）。
 池、窗口、切分、归一化、超参与 batchG_evt 逐位相同，两臂读数可以同尺对照。
@@ -28,6 +32,8 @@ warnings.filterwarnings("ignore")
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "scripts"))
+
+from stock_selector_qlib.dip_rule import FIRST_SELL_OFFSET    # noqa: E402
 
 QLIB_DIR = Path("/data/work/qlib_data/cn")
 OUT_DIR = REPO / "data" / "qlib"
@@ -60,7 +66,7 @@ def load_pool(name: str) -> list[str]:
     return out
 
 
-def build_events(pool, beg, end, min_chg, max_gap, stop_pct, max_hold):
+def build_events(pool, beg, end, min_chg, max_gap, stop_pct, max_hold, first_sell):
     """逐批取因子超集 + 日线面板 ⇒ 只保留走完规则的事件行（内存靠切批压住）。"""
     from qlib.data import D
 
@@ -82,7 +88,7 @@ def build_events(pool, beg, end, min_chg, max_gap, stop_pct, max_hold):
         ev = rule_event_rows(px.rename(columns={"$close": "close", "$open": "open",
                                                 "$low": "low"}),
                              min_chg=min_chg, max_gap=max_gap,
-                             stop_pct=stop_pct, max_hold=max_hold)
+                             stop_pct=stop_pct, max_hold=max_hold, first_sell=first_sell)
         n_ev = len(ev)
         if n_ev:
             keep = ev.index.intersection(feat.index)
@@ -138,6 +144,8 @@ def main() -> int:
     ap.add_argument("--max-gap", type=float, default=0.0, help="次日开盘相对今收的上界（下跌就买）")
     ap.add_argument("--stop-pct", type=float, default=-0.05, help="止损线（相对买入价）")
     ap.add_argument("--max-hold", type=int, default=10, help="持有上限交易日（含买入那天）")
+    ap.add_argument("--first-sell", type=int, default=FIRST_SELL_OFFSET,
+                    help="买入后第几根才允许卖（A 股 T+1 ⇒ 1=次日；0 只会复现已作废的那版标签）")
     ap.add_argument("--out-name", default="batchH_r1")
     args = ap.parse_args()
 
@@ -147,11 +155,12 @@ def main() -> int:
     pool = load_pool(args.pool)
     print(f"[池] {args.pool} → {len(pool)} 只，窗口 {args.beg}→{args.end}，规则 "
           f"涨≥{args.min_chg * 100:.1f}% ∩ 明开<{args.max_gap * 100:.1f}% 开盘买 → "
-          f"收盘>买入价卖 / 跌{args.stop_pct * 100:.1f}%止损 / 上限{args.max_hold}天")
+          f"买入后第 {args.first_sell} 根起收盘>买入价卖 / "
+          f"跌{args.stop_pct * 100:.1f}%止损 / 上限{args.max_hold}天")
 
     t0 = time.time()
     X, y = build_events(pool, args.beg, args.end, args.min_chg, args.max_gap,
-                        args.stop_pct, args.max_hold)
+                        args.stop_pct, args.max_hold, args.first_sell)
     d = y.index.get_level_values("datetime")
     mix = y["reason"].value_counts(normalize=True).to_dict()
     print(f"[事件] 合计 {len(y)} 笔 / {d.nunique()} 个交易日（{time.time() - t0:.0f}s），"
@@ -203,18 +212,29 @@ def main() -> int:
 
     dest = artifacts.save(booster, list(X.columns), center, scale, pool,
                           {"run_id": args.out_name,
-                           "label": "rule(T+1开盘买→收盘涨卖/跌5%止损/上限10天)",
+                           "label": (f"rule(明开买→买入后第{args.first_sell}根起收盘涨卖/"
+                                     f"跌5%止损/上限{args.max_hold}天)"),
                            "rule_spec": {"min_chg": args.min_chg, "max_gap": args.max_gap,
                                          "stop_pct": args.stop_pct, "max_hold": args.max_hold,
+                                         "first_sell_offset": args.first_sell,
                                          "cost": COST},
                            "train_end": "2022-12-31", "test_beg": args.test_beg,
+                           # App 上那句「历史回放」从这里读，不写在代码里：换标签时代码里那句
+                           # 会变成假话（§53 的 +0.335%/笔 就是这么留下的）。
+                           "readout": {"test_n": int(ro_all["n"]), "test_days": int(ro_all["days"]),
+                                       "rule_gross": float(ro_all["base"]["gross"]),
+                                       "rule_net": float(ro_all["base"]["net"]),
+                                       "up_share": float((y[te]["reason"] == "up").mean()),
+                                       "hold_median": float(y[te]["days"].median()),
+                                       "head5": ro_all["head5"], "head10": ro_all["head10"]},
                            "iters": iters, "n_events": int(len(y)),
                            "exported_at": time.strftime("%Y-%m-%d %H:%M:%S")},
                           dest=OUT_DIR / f"model_{name}")
     (OUT_DIR / f"run_{args.out_name}.json").write_text(json.dumps(
         {"run_id": args.out_name, "pool": args.pool, "window": [args.beg, args.end],
          "rule_spec": {"min_chg": args.min_chg, "max_gap": args.max_gap,
-                       "stop_pct": args.stop_pct, "max_hold": args.max_hold, "cost": COST},
+                       "stop_pct": args.stop_pct, "max_hold": args.max_hold,
+                       "first_sell_offset": args.first_sell, "cost": COST},
          "n": {"train": int(tr.sum()), "valid": int(va.sum()), "test": int(te.sum())},
          "iters": iters, "rmse_valid": float(booster.best_score["valid_1"]["rmse"]),
          "event_mean_label": float(y["label"].mean()),

@@ -166,6 +166,13 @@
     // 系统监控
     systemMetrics: () => request('GET', '/system/metrics'),
 
+    // 影子账号（纸面交易账本，只读；数据由定时脚本落盘 data/paper_book/）
+    paperBookState: () => request('GET', '/paper-book/state'),
+    paperBookOrder: () => request('GET', '/paper-book/order'),
+    paperBookTarget: () => request('GET', '/paper-book/target'),
+    paperBookIntraday: (d) => request('GET', '/paper-book/intraday' + (d ? '?date=' + d : '')),
+    paperBookLedger: (p) => request('GET', '/paper-book/ledger?page=' + (p.page || 1) + '&size=' + (p.size || 30)),
+
     // 规则集（页面自定义卖出/加仓判据；应用即切换线上生效判定并投递全市场回放）
     ruleSetOptions: () => request('GET', '/rule-sets/options'),
     ruleSetActive: () => request('GET', '/rule-sets/active'),
@@ -176,6 +183,19 @@
     deleteRuleSet: (id) => request('DELETE', '/rule-sets/' + encodeURIComponent(id)),
     applyRuleSet: (id) => request('POST', '/rule-sets/' + encodeURIComponent(id) + '/apply'),
     replayRuleSet: (id) => request('POST', '/rule-sets/' + encodeURIComponent(id) + '/replay'),
+
+    // 自动化交易流水线（超管；保存≠生效，应用才写真源）
+    pipelineOptions: () => request('GET', '/pipelines/options'),
+    pipelineActive: () => request('GET', '/pipelines/active'),
+    pipelines: (p) => request('GET', '/pipelines?page=' + (p.page || 1) + '&size=' + (p.size || 20)),
+    pipelineDetail: (id) => request('GET', '/pipelines/' + encodeURIComponent(id)),
+    createPipeline: (d) => request('POST', '/pipelines', d),
+    updatePipeline: (id, d) => request('PUT', '/pipelines/' + encodeURIComponent(id), d),
+    deletePipeline: (id) => request('DELETE', '/pipelines/' + encodeURIComponent(id)),
+    pipelineValidateDraft: (d) => request('POST', '/pipelines/validate-draft', d),
+    pipelineValidate: (id) => request('POST', '/pipelines/' + encodeURIComponent(id) + '/validate'),
+    pipelineDryRun: (id) => request('POST', '/pipelines/' + encodeURIComponent(id) + '/dry-run'),
+    applyPipeline: (id, d) => request('POST', '/pipelines/' + encodeURIComponent(id) + '/apply', d),
   };
 
   window.API = api;

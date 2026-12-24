@@ -18,6 +18,7 @@ import pandas as pd
 import pytest
 
 from stock_selector_qlib.dip_rule import (
+    FIRST_SELL_OFFSET,
     MAX_HOLD,
     STOP_PCT,
     UP_MIN_CHG,
@@ -35,47 +36,62 @@ def _s(vals):
 # --- 出场规则本体 -------------------------------------------------------------------------
 
 
-def test_up_day_exits_at_that_close():
-    """买入当天收盘就高于开盘 ⇒ 当天卖（买入价=那天开盘）。"""
-    out = rule_exit(10.0, _s([9.9, 10.2]), _s([10.3, 10.5]))
-    assert (out["reason"], out["days"], out["price"]) == ("up", 0, 10.3)
+def test_t_plus_one_rule_exit_cannot_sell_on_buy_day():
+    """A 股 T+1：买入当天的行情一律不算出场，哪怕收盘已经高于买入价。
+
+    用户 2026-11-02 的原话是「今天下午选股、明天挂单、**后天**高开卖出」——最早能卖的
+    那天就是买入次日。旧实现从买入当天起判，60% 的笔因此按做不到的交易计了收益（docs §53）。
+    """
+    out = rule_exit(10.0, _s([10.0, 10.1]), _s([9.9, 10.0]), _s([10.3, 10.2]))
+    assert (out["days"], out["reason"], out["price"]) == (1, "up", 10.2)
+
+
+def test_stop_can_execute_only_from_the_next_day():
+    """买入当天就砸穿止损线也动不了手 ⇒ 顺延到次日；次日开盘已在线下 ⇒ 按开盘价成交。
+
+    这条同时修掉旧实现的两处乐观：① 当天卖不掉却按当天算；② 无论跌多少都按线价 0.95 成交。
+    """
+    out = rule_exit(10.0, _s([10.0, 9.2]), _s([9.4, 9.1]), _s([9.45, 9.2]))
+    assert (out["days"], out["reason"]) == (1, "stop")
+    assert pytest.approx(out["price"]) == 9.2
+
+
+def test_stop_at_the_line_when_that_open_is_above_it():
+    """次日开盘还在线上、盘中摸到线 ⇒ 按挂单价 买入价×0.95 成交。"""
+    out = rule_exit(10.0, _s([10.0, 9.8]), _s([9.9, 9.40]), _s([9.95, 9.55]))
+    assert (out["days"], out["reason"]) == (1, "stop")
+    assert pytest.approx(out["price"]) == 9.5
 
 
 def test_stop_wins_over_up_same_day():
     """同日既触及 −5% 又收盘高于买入价 ⇒ 记止损，不记止盈（保守）。"""
-    out = rule_exit(10.0, _s([9.40]), _s([10.60]))
-    assert (out["reason"], out["days"]) == ("stop", 0)
-    assert pytest.approx(out["price"]) == 9.5
-
-
-def test_stop_price_is_the_line_not_the_closer_low():
-    """止损按挂单价 买入价×0.95 成交，不是按当天更低的收盘价（跌穿也只在 0.95 那档出货）。"""
-    out = rule_exit(10.0, _s([9.49, 8.10]), _s([9.49, 8.30]))
-    assert out["days"] == 0
+    out = rule_exit(10.0, _s([10.0, 9.8]), _s([9.9, 9.40]), _s([9.9, 10.60]))
+    assert (out["reason"], out["days"]) == ("stop", 1)
     assert pytest.approx(out["price"]) == 9.5
 
 
 def test_close_equal_to_entry_is_not_up():
     """收盘正好等于买入价不算「涨了」：止盈判据是严格大于。"""
-    out = rule_exit(10.0, _s([9.8, 9.8]), _s([10.0, 10.001]))
-    assert (out["days"], out["reason"]) == (1, "up")
+    out = rule_exit(10.0, _s([10.0, 9.8, 9.8]), _s([9.8, 9.8, 9.8]), _s([9.9, 10.0, 10.001]))
+    assert (out["days"], out["reason"]) == (2, "up")
 
 
 def test_flat_path_exits_at_cap():
-    """一直在 −4% 附近横着 ⇒ 满 MAX_HOLD 天到期，按最后一根收盘卖。"""
-    out = rule_exit(10.0, _s([9.6] * MAX_HOLD), _s([9.8] * MAX_HOLD))
+    """一直在 −4% 附近横着 ⇒ 满 MAX_HOLD 根到期，按最后一根收盘卖。"""
+    out = rule_exit(10.0, _s([9.6] * MAX_HOLD), _s([9.6] * MAX_HOLD), _s([9.8] * MAX_HOLD))
     assert (out["reason"], out["days"], out["price"]) == ("expired", MAX_HOLD - 1, 9.8)
 
 
 def test_unresolved_when_bars_run_out():
     """行情不够 MAX_HOLD 根又没触发 ⇒ reason=open、不给价（绝不拿最后一根假装有成交）。"""
-    out = rule_exit(10.0, _s([9.6, 9.6, 9.6]), _s([9.7, 9.7, 9.7]))
+    out = rule_exit(10.0, _s([9.6, 9.6, 9.6]), _s([9.6, 9.6, 9.6]), _s([9.7, 9.7, 9.7]))
     assert out["reason"] == "open"
     assert np.isnan(out["price"])
 
 
 def test_up_on_the_fifth_bar():
-    out = rule_exit(10.0, _s([9.7, 9.6, 9.7, 9.9, 10.2]), _s([9.8, 9.7, 9.8, 9.95, 10.4]))
+    out = rule_exit(10.0, _s([9.7] * 5), _s([9.7, 9.6, 9.7, 9.9, 10.2]),
+                    _s([9.8, 9.7, 9.8, 9.95, 10.4]))
     assert (out["reason"], out["days"], out["price"]) == ("up", 4, 10.4)
 
 
@@ -83,6 +99,7 @@ def test_constants_are_the_users_spec():
     assert pytest.approx(STOP_PCT) == -0.05     # 「只要跌 5% 就卖出」
     assert pytest.approx(UP_MIN_CHG) == 0.05    # 「今天涨得多的（比如 ≥+5%）」
     assert MAX_HOLD == 10                       # 我补的唯一一个数
+    assert FIRST_SELL_OFFSET == 1               # T+1：买入次日才是第一个可卖日
 
 
 # --- 事件行（T 涨 ≥+5% ⇒ T+1 开盘低于 T 收盘才买，之后走上面的出场规则）----------------------
@@ -131,6 +148,20 @@ def test_gap_up_next_day_is_not_an_event():
     assert len(rule_event_rows(p)) == 0
 
 
+def test_first_sell_zero_knob_reproduces_the_same_day_exit():
+    """`first_sell=0` 能原样复现 §53 改掉的那个 bug（买入当天收盘高过开盘 ⇒ 当天就出场）。
+
+    留这个开关有两个用处：旧读数要能追溯，以及证明默认值 1 确实在挡当天卖。
+    """
+    p = _panel().copy()
+    p.loc[(pd.Timestamp("2024-01-07"), "SH600001"), "close"] = 10.30   # 买入当天就高过开盘价
+    assert (rule_event_rows(p).iloc[0]["days"],
+            rule_event_rows(p).iloc[0]["reason"]) == (2, "up")
+    old = rule_event_rows(p, first_sell=0).iloc[0]
+    assert (old["days"], old["reason"]) == (0, "up")
+    assert pytest.approx(old["label"], rel=1e-12) == 10.30 / 10.0 - 1
+
+
 def test_exit_components_are_carried_for_audit():
     out = rule_event_rows(_panel())
     row = out.iloc[0]
@@ -162,6 +193,13 @@ def test_stop_path_label_is_exactly_minus_five_percent():
     row = out.iloc[0]
     assert (row["reason"], row["days"]) == ("stop", 1)
     assert pytest.approx(row["label"], rel=1e-12) == STOP_PCT
+
+
+def test_event_exit_date_is_strictly_after_the_buy_date():
+    """训练行审计：出场日必须晚于买入日（T+1 做不到当天了结，出现相等就是又写回去了）。"""
+    out = rule_event_rows(_panel())
+    assert (out["exit_date"] > out["exec_date"]).all()
+    assert (out["days"] >= FIRST_SELL_OFFSET).all()
 
 
 def test_panel_with_instrument_first_index_is_reordered():

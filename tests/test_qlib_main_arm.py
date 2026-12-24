@@ -120,6 +120,47 @@ def test_day_ranking_says_so_when_the_arm_population_is_empty(monkeypatch, caplo
     assert "5.0" in msg and "今天没有" in msg
 
 
+# ---------------------------------------------------------------- 行情薄日不能被闸门藏起来
+def test_thin_panel_day_alerts_with_the_pregate_pool(monkeypatch):
+    """2026-11-02 实测：日线爬虫只落库 595/6922 只 ⇒ 面板那天池内 42/900 只有柱子，
+    人群闸门（涨≥5%）只放出 3 只，护栏后进榜 2 只。榜单日志写的是「2/3 只进榜」，
+    而覆盖率告警的分母取的也是闸门后的 3 只 ⇒ 2/3=67%、3/3=100% 都永远不响。
+
+    薄日必须自己说出口：分母要用**闸门前**的名单只数，分子用「当天真有行情的只数」。
+    """
+    seen: dict = {}
+    _wire(monkeypatch, _art(RULE_META, "batchH_r1"), POOL, CHG, SCORES)
+    # 四只里两只那天没柱子（涨幅判不了 = None）：闸门后只剩 2 只，看起来 100% 健康
+    thin = {"SH600001": 0.080, "SZ002636": 0.0603, "SH600003": None, "SZ000960": None}
+    monkeypatch.setattr(serving, "pct_of_day", lambda syms, date: {s: thin.get(s) for s in syms})
+    monkeypatch.setattr(serving, "alert_ranking_coverage",
+                        lambda problem: seen.setdefault("problems", []).append(problem) or True)
+    serving._alerted_dates.clear()
+
+    serving.day_ranking(refresh=True)
+
+    problems = seen.get("problems") or []
+    assert problems, "薄日没报出覆盖率问题：告警的分母还挂在闸门后的人口上"
+    p = problems[0]
+    assert (p["ranked"], p["pool"]) == (2, 4)
+    assert "日线" in p["label"]
+    serving._alerted_dates.clear()
+
+
+def test_full_panel_day_stays_silent_under_the_gate(monkeypatch):
+    """反例：四只都有行情、闸门放 2 只、2 只都打上分 ⇒ 没有覆盖率问题要报。"""
+    seen: dict = {}
+    _wire(monkeypatch, _art(RULE_META, "batchH_r1"), POOL, CHG, SCORES)
+    monkeypatch.setattr(serving, "alert_ranking_coverage",
+                        lambda problem: seen.setdefault("problems", []).append(problem) or True)
+    serving._alerted_dates.clear()
+
+    serving.day_ranking(refresh=True)
+
+    assert [p for p in seen.get("problems", []) if p] == []
+    serving._alerted_dates.clear()
+
+
 # ---------------------------------------------------------------- ③ 主榜行的文案与价位块
 def _main_row(**over) -> dict:
     row = {"code": "002636", "qlib_symbol": "SZ002636", "date": DAY, "score_raw": 0.9,

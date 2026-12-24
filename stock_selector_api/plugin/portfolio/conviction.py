@@ -2,9 +2,12 @@
 
 口径（全部来自 scripts/train_conviction_model.py 写出的 conviction_model.json，别在这里改数）：
 - 传了 action（诊断里的 hold/sell 判定）且有下行模型时，`conviction_pct` = **对当前动作的
-  实测支持度**：sell=P(未来10日最低价跌破 close×(1−10%))、hold=1−该概率。下跌比上涨好预测
+  实测支持度**（2026-11-03 用户拍板）：sell=P(未来10日最低价跌破 close×(1−10%))、
+  hold=1−该概率——「崩的概率只有 3% ⇒ 持有可信度 97%」。下跌比上涨好预测
   （复验窗 AUC 0.73 vs 0.56），且校准几乎一行不差（预测1.8%档实测1.9%、51%档实测48%）。
   边界：含义是「崩不崩」不是「赚不赚」；卖出侧历史上限 ~85%（2024→2026 独立窗实测）。
+  动作随形态规则翻转而 p 不变时显示数会翻面（600272 案例）——这是口径的本意，
+  用文案（原值 + _split_note 分歧提示）说破，不改数字。
 - 没有 action 或下行模型缺位时，回退上涨口径：`conviction_pct` = 模型分数经**样本外分位档
   校准**后的实测止盈率，含义是 P(未来 horizon 根内先触 close*(1+take) | 先触 take 或先触
   stop 之一，同根双触算止损)；中性窗口（两边都没触，占 ~44%）已剔除，是**条件概率**。
@@ -49,13 +52,18 @@ def _path(env: str, default: Path) -> Path:
 
 
 def evaluate(row: dict | None, action: str | None = None,
-             cost_price: float | None = None) -> dict:
+             cost_price: float | None = None,
+             price: float | None = None) -> dict:
     """最新指标行 → 冻结契约那 7 个字段（缺数据时为 None，调用方直接 update）。
 
     `cost_price` 给定时（持仓诊断里的成本均价）且**成本锚臂**可用，`conviction_pct` 走 §50 口径：
     线 = 成本×(1−10%) 是一个钉死的绝对价，问的是「未来 10 个交易日内最低价碰到这条线的概率」——
     现价越靠近线，这个数只能越高。现价已在线下 ⇒ 只说「已跌破」，不给概率（历史上没有样本能
     支撑 100% 这种数）。缺成本或没有该臂时，逐条回退下面两档，且文案写明用的是哪一口径。
+
+    `price`（实时价，2026-11-03 起）：成本锚臂的「离线距离」x 与已破线判断按它算，不再用
+    日线行的昨收——盘中 13.71 和昨收 12.74 的档位能差出 50pp，盈亏都换实时价了，
+    概率的几何项没理由还停在昨天。指标行（动量/量能等特征）仍来自日线，缺实时价时回退昨收。
 
     `action` 给定时（诊断里由形态规则判出的 hold/sell）且下行模型可用，`conviction_pct`
     改口径为「对当前显示动作的实测支持度」：sell=「P(未来10日跌破当日收盘−10%)事件概率」、
@@ -90,7 +98,7 @@ def evaluate(row: dict | None, action: str | None = None,
     if not ok:
         return fields                                   # 核心特征不齐 → 不猜
     if action in ("hold", "sell"):
-        done = _barrier(fields, row, meta, pack, action, cost_price, close)
+        done = _barrier(fields, row, meta, pack, action, cost_price, close, price)
         if done is not None:
             return done
     dpack, dmeta = pack.get("downside_booster"), meta.get("downside")
@@ -131,21 +139,29 @@ def _barrier_gap(close, line):
 
 
 def _barrier(fields: dict, row: dict, meta: dict, pack: dict,
-             action: str, cost_price, close):
-    """成本锚档（§50）。用不上（没这臂/没成本）返回 None 让调用方回退，用得上返回 fields。"""
+             action: str, cost_price, close, price=None):
+    """成本锚档（§50）。用不上（没这臂/没成本）返回 None 让调用方回退，用得上返回 fields。
+
+    2026-11-03 定稿口径（用户拍板）：可信度 = **对当前动作的支持度**。sell=P(跌破)、
+    hold=1−P——「下跌到成本−10%的概率只有 3%」⇒「持有可信度 97%」，这才是用户心里的数。
+    600272 的跳变问题（p 不变而显示数 75↔25 翻面）不改数字，靠文案说破：
+    文案永远带事件原值，判定与模型打架时加「两套判据分歧」提示（_split_note）。
+
+    `price`（实时价）：离线距离与已破线判断用它，不用日线行的昨收（盘中差一个档位）。"""
     bblock, bpack = meta.get("barrier"), pack.get("barrier_booster")
     if not bblock or bpack is None:
         return None
     drop = bblock.get("drop", 0.10)
     line = _cost_line(cost_price, drop)
-    if line is None or close is None or close <= 0:
+    close_eff = _num(price) or close
+    if line is None or close_eff is None or close_eff <= 0:
         return None
-    if close <= line:                                   # R6：已破线不外推、不编 100%
+    if close_eff <= line:                               # R6：已破线不外推、不编 100%
         fields["conviction_text"] = (
             f"已跌破你成本的−{drop * 100:.0f}%（成本{_num(cost_price):.2f}→线 {line:.2f}，"
-            f"现价 {close:.2f}）")
+            f"现价 {close_eff:.2f}）")
         return fields
-    x = _barrier_gap(close, line)
+    x = _barrier_gap(close_eff, line)
     bvec, bok = features.row_to_vector_with_barrier(row, x)
     if not bok:
         return None
@@ -154,7 +170,7 @@ def _barrier(fields: dict, row: dict, meta: dict, pack: dict,
     pct = round(p * 100.0, 1) if action == "sell" else round((1.0 - p) * 100.0, 1)
     fields["conviction_pct"] = pct
     fields["conviction_level"] = _support_level(pct)
-    fields["conviction_text"] = _barrier_text(action, p, x, line, close, cost_price, bblock)
+    fields["conviction_text"] = _barrier_text(action, p, x, line, close_eff, cost_price, bblock)
     return fields
 
 
@@ -215,7 +231,7 @@ def _layer_key(layer: dict) -> str:
 
 def _barrier_text(action: str, p: float, x: float, line: float, close: float,
                   cost_price, bblock: dict) -> str:
-    """卖出侧印原值 P，持有侧印补数但**原值一定露出来**；线是绝对价，必须写进文案。"""
+    """支持度做主数、事件原值一定露出来；线是绝对价，必须写进文案。"""
     h = bblock["label_contract"]["horizon"]
     drop = bblock.get("drop", 0.10) * 100
     layer = _nearest_layer(bblock, x)
@@ -228,8 +244,26 @@ def _barrier_text(action: str, p: float, x: float, line: float, close: float,
             f"的概率{p * 100:.1f}%（现价{close:.2f}，还差{x * 100:.1f}%碰到线；{n}{extra}）{beyond}")
     if action == "sell":
         return f"卖出可信度 {p * 100:.1f}%（={core}，成本{float(cost_price):.2f}的−{drop:.0f}%）"
-    return (f"持有可信度 {(1 - p) * 100:.1f}%（=1−{core}）。这是「不崩到成本线下」的概率，"
-            "不等于「会赚」")
+    support = round((1 - p) * 100.0, 1)
+    split = _split_note(action, support, p)
+    return (f"持有可信度 {support:.1f}%（=1−{core}）。这是「不崩到成本线下」的概率，"
+            "不等于「会赚」" + split)
+
+
+def _split_note(action: str, support: float, p_down: float) -> str:
+    """判定与模型打架时把分歧说破：规则判 hold 但支持度不足一半，读起来像自相矛盾。
+
+    实况（2026-11-03 用户质询）：同一只票先「卖出可信度 70%」后「持有可信度 20%」——
+    形态规则随价格反弹把 action 翻回 hold，而下行概率反而 70%→80%。数字都没错，
+    缺的是一句「两套判据分歧」，否则 20% 读起来像系统不信自己的判定。
+    """
+    if support >= 50:
+        return ""
+    if action == "hold":
+        return (f"。注意：形态规则判「持有」，但下行模型跌破概率{p_down * 100:.1f}%偏高、"
+                "对本判定支持度不足一半——两套判据分歧，风险信号优先看这条")
+    return (f"。注意：形态规则判「卖出」，但下行模型跌破概率{p_down * 100:.1f}%并不高、"
+            "对本判定支持度不足一半——两套判据分歧，可能是形态规则先一步报警")
 
 
 def _support_level(pct: float) -> str:
@@ -242,7 +276,11 @@ def _support_level(pct: float) -> str:
 
 
 def _downside_action(action: str, seg: dict, dmeta: dict) -> tuple[float, str, str]:
-    """(可信度%, 档, 文案)。事件原值一定印出来——只给补数会读成「稳=会赚」。"""
+    """(可信度%, 档, 文案)。2026-11-03 用户拍板：可信度 = 对当前动作的支持度。
+
+    sell=P(跌破)、hold=1−P（「崩的概率只有 3% ⇒ 持有可信度 97%」）。
+    事件原值永远在文案里；判定与模型打架时由 _split_note 说破。
+    """
     lc = dmeta["label_contract"]
     h = lc["horizon"]
     drop = lc.get("drop", 0.10) * 100
@@ -263,7 +301,7 @@ def _downside_action(action: str, seg: dict, dmeta: dict) -> tuple[float, str, s
         support, head = round(100.0 - p_down, 1), "持有可信度"
         core = (f"{head} {support:.1f}%（=1−未来{h}日跌破当日收盘−{drop:.0f}%概率{p_down:.1f}%，"
                 f"样本外同档{n}{btxt}{extra}）。这是「不崩」（最低价没跌破当日收盘−{drop:.0f}%）"
-                "的概率，不等于「会赚」")
+                "的概率，不等于「会赚」" + _split_note(action, support, p_down / 100.0))
     return support, _support_level(support), core
 
 

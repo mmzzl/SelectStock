@@ -20,7 +20,9 @@ from api.v1 import (
     news,
     backtest,
     ruleset,
+    pipelines,
     profit_scan,
+    paper,
     system,
     upgrade,
 )
@@ -71,10 +73,15 @@ api_router.include_router(backtest.router, dependencies=_password_gate)
 
 # —— 规则集模块（自定义卖出/加仓判据 → 应用后判定与可信度都走它）——
 api_router.include_router(ruleset.router, dependencies=_password_gate)
+# —— 自动化交易流水线（超管专属，路由内再挂 require_roles；应用需当前密码二次确认）——
+api_router.include_router(pipelines.router, dependencies=_password_gate)
 api_router.include_router(system.router, dependencies=_password_gate)
 
 # —— 逐笔盈亏扫描（预计算结果只读，判定口径见 scripts/profit_scan.py）——
 api_router.include_router(profit_scan.router, dependencies=_password_gate)
+
+# —— 影子账号（纸面交易账本，只读，数据由定时脚本落盘）——
+api_router.include_router(paper.router, dependencies=_password_gate)
 
 # —— 版本升级模块（超管） ——
 api_router.include_router(upgrade.router, dependencies=_password_gate)

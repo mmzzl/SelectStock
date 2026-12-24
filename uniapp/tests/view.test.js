@@ -109,6 +109,8 @@ test("可信度结构化：百分比取整 + 等级徽章 + 短说明；没有�
   const r = { convictionPct: 62.5, convictionLevel: "高",
               convictionText: "同类 hold 20 日内 45% 转为卖出" };
   assert.equal(convictionHead(r), "可信度 63%");   // 压到整数
+  // 2026-11-03 口径定稿：可信度=对动作支持度，两边同一叫法，App 不再按 action 分标签
+  assert.equal(convictionHead({ ...r, action: "hold" }), "可信度 63%");
   assert.equal(convictionLevelText(r), "高");
   assert.equal(convictionLevelClass(r), "high");
   assert.equal(convictionNote(r), "同类 hold 20 日内 45% 转为卖出");

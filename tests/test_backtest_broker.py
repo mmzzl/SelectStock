@@ -82,6 +82,29 @@ class TestSell:
         with pytest.raises(KeyError):
             broker.sell("600000", "d", price=12.0)
 
+    def test_sell_of_shares_bought_the_same_day_is_blocked(self):
+        """A 股 T+1：当天买到的股数当天卖不掉。§53 那批「当日了结」的读数就是没有这道闸才漏出来的。"""
+        broker = make_broker(capital=100000)
+        broker.buy("600000", "x", "2026-11-02", price=10.0, amount=20000)
+        with pytest.raises(ValueError, match="T\\+1"):
+            broker.sell("600000", "2026-11-02", price=12.0)
+        assert broker.positions["600000"].shares == 2000
+
+    def test_sell_next_day_is_allowed(self):
+        broker = make_broker(capital=100000)
+        broker.buy("600000", "x", "2026-11-02", price=10.0, amount=20000)
+        assert broker.sell("600000", "2026-11-03", price=12.0) > 0
+
+    def test_same_day_add_only_blocks_the_added_shares(self):
+        """老仓当天能卖，当天加的那一部分不能：卖出只动可卖额度。"""
+        broker = make_broker(capital=100000, position_cap_pct=1.0)
+        broker.buy("600000", "x", "d", price=10.0, amount=10000)      # 1000 股，隔天可卖
+        broker.add("600000", "x", "d2", price=10.0, amount=10000)     # 当天再加 1000 股
+        with pytest.raises(ValueError, match="T\\+1"):
+            broker.sell("600000", "d2", price=12.0)                   # 2000 股全卖 ⇒ 违规
+        broker.sell("600000", "d2", price=12.0, shares=1000)          # 只卖昨天的 1000 股
+        assert broker.positions["600000"].shares == 1000
+
 
 class TestAdd:
     def test_add_updates_avg_price(self):

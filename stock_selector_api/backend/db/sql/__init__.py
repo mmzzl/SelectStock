@@ -13,6 +13,7 @@ from db.sql.trades import TradeRecord
 from db.sql.inbox import InboxMessage
 from db.sql.selection import SelectJob, SelectResult
 from db.sql.ruleset import RuleSet
+from db.sql.pipeline import PipelineDefinition
 from db.sql.backtest import BacktestJob
 from db.sql.upgrade import UpgradePackage
 
@@ -35,6 +36,7 @@ __all__ = [
     "SelectJob",
     "SelectResult",
     "RuleSet",
+    "PipelineDefinition",
     "BacktestJob",
     "UpgradePackage",
     "user_roles",

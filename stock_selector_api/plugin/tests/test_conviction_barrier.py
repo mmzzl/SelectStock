@@ -117,6 +117,7 @@ def test_probability_rises_as_price_approaches_cost_line():
 
 
 def test_hold_is_complement_and_event_value_is_printed():
+    """2026-11-03 定稿：可信度=对动作支持度（hold=1−P）；原值必须露在文案里。"""
     _inject_barrier()
     sell = conviction.evaluate({**ROW, "close": 9.2}, action="sell", cost_price=10.0)
     hold = conviction.evaluate({**ROW, "close": 9.2}, action="hold", cost_price=10.0)
@@ -258,9 +259,10 @@ def test_analyzer_passes_cost_price(monkeypatch):
 
     seen = {}
 
-    def fake_evaluate(row, action=None, cost_price=None):
+    def fake_evaluate(row, action=None, cost_price=None, price=None):
         seen["action"] = action
         seen["cost_price"] = cost_price
+        seen["price"] = price
         return {"conviction_pct": None, "conviction_level": None, "conviction_text": None,
                 "take_profit_price": None, "game_v": None, "game_s": None, "game_text": None}
 
@@ -327,3 +329,21 @@ def test_moving_the_barrier_file_away_rolls_back_without_restart(tmp_path, monke
 
     off.rename(bar)
     assert "barrier_booster" in conviction._package()          # 挪回来又生效
+
+
+def test_live_price_overrides_daily_close_for_barrier():
+    """2026-11-03：盘中实时价参与离线距离（600272 案例：昨收 12.74 vs 实时 13.71 差一个档位）。"""
+    bar = _inject_barrier()
+    out = conviction.evaluate({**ROW, "close": 9.2}, action="hold",
+                              cost_price=10.0, price=10.5)
+    vec, _ = bar.calls[-1]
+    assert vec[-1] == pytest.approx(1 - 9.0 / 10.5)     # x 按实时价算，不按昨收
+    assert "10.50" in out["conviction_text"]            # 文案里的现价也是实时价
+
+
+def test_live_price_below_line_reports_broken_even_if_daily_close_above():
+    _inject_barrier()
+    out = conviction.evaluate({**ROW, "close": 9.2}, action="hold",
+                              cost_price=10.0, price=8.5)
+    assert "已跌破" in out["conviction_text"]            # 实时价在线下就不给概率
+    assert out["conviction_pct"] is None
