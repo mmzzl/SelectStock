@@ -100,6 +100,7 @@ func newAssistant(cfg Config) *Assistant {
 	a.mcp = newMCPManager(cfg.MCPServers)
 	a.brain.mcp = a.mcp
 	a.em = newEMTracker(cfg, a.mcp)
+	a.em.client = a.client
 	a.brain.em = func(refresh bool) string {
 		if a.em == nil || !a.em.configured() {
 			return "未接入东方财富客户端工具（em MCP）"

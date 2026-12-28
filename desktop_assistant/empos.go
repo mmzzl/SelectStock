@@ -79,6 +79,8 @@ type EMPositionBook struct {
 	DayPnL      float64      `json:"day_pnl"`
 	Positions   []EMPosition `json:"positions"`
 	Shot        string       `json:"shot,omitempty"`
+	SyncedAt    time.Time    `json:"synced_at,omitempty"`
+	SyncErr     string       `json:"sync_err,omitempty"`
 }
 
 func emPositionsPath() string {
@@ -411,6 +413,11 @@ func (b EMPositionBook) Summary() string {
 	if !b.LiveAt.IsZero() {
 		stamp += "，实时价 " + b.LiveAt.Format("15:04:05")
 	}
+	if !b.SyncedAt.IsZero() && b.SyncErr == "" {
+		stamp += "，已写入数据库 " + b.SyncedAt.Format("15:04:05")
+	} else if b.SyncErr != "" {
+		stamp += "，写数据库失败"
+	}
 	var sb strings.Builder
 	fmt.Fprintf(&sb, "东方财富实盘持仓（%s）\n", stamp)
 	fmt.Fprintf(&sb, "总资产 %.2f｜市值 %.2f｜可用 %.2f｜持仓盈亏 %+.2f｜当日 %+.2f\n",
@@ -593,8 +600,14 @@ func inTradingSession(t time.Time) bool {
 type emTracker struct {
 	mu        sync.Mutex
 	refreshMu sync.Mutex
-	mcp       *mcpManager
-	cfg       EMMonitorConfig
+	mcp    *mcpManager
+	client *apiClient
+	cfg    EMMonitorConfig
+
+	syncAt      time.Time
+	syncAttempt time.Time
+	syncErr     string
+	lastSync    syncResult
 
 	book     EMPositionBook
 	hasBook  bool
@@ -760,6 +773,13 @@ func (t *emTracker) Refresh() (EMPositionBook, []ProactiveEvent, error) {
 	t.failing = false
 	t.mu.Unlock()
 	saveEMBook(book)
+	// Push the fresh OCR book into the SelectStock console database so the
+	// 持仓页 matches the real brokerage account. Failure must not break OCR.
+	if t.client != nil {
+		if _, serr := t.syncBookToDB(book); serr != nil {
+			log.Printf("em holdings sync to db failed: %v", serr)
+		}
+	}
 
 	var events []ProactiveEvent
 	if wasFailing {
@@ -904,6 +924,7 @@ func (a *Assistant) emRefreshReply() string {
 		return "东方财富持仓更新失败了：" + err.Error() + "\n连接恢复后我会按周期自动重试；先给你看上次缓存：\n" + a.em.Current().Summary()
 	}
 	reply := "已从东方财富客户端更新实盘持仓（只读资金持仓页）：\n" + a.em.Current().Summary()
+	reply += "\n" + a.em.SyncStatusLine()
 	for _, ev := range events {
 		if ev.Title == "实盘新增持仓" || strings.HasPrefix(ev.Key, "em:qty:") || strings.HasPrefix(ev.Key, "em:gone:") {
 			reply += "\n" + ev.Title + "：" + ev.Body
@@ -1034,6 +1055,7 @@ func (a *assistantApp) emMonitorTick(now time.Time, first bool) {
 			log.Printf("em monitor refresh failed: %v", err)
 		}
 	}
+	t.ensureDBSynced(now)
 	events = append(events, t.failureEvents(now)...)
 	if len(events) > 0 {
 		a.proactive.emit(a, events)

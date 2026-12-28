@@ -15,6 +15,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/text/encoding/simplifiedchinese"
 )
 
 const (
@@ -244,13 +246,31 @@ type apiEnvelope struct {
 }
 
 func (c *apiClient) get(path string, out any) error {
-	req, err := http.NewRequest(http.MethodGet, c.cfg.APIBase+path, nil)
+	return c.doJSON(http.MethodGet, path, nil, out)
+}
+
+// doJSON performs an authenticated JSON request against the SelectStock API.
+// Only the position-sync code path issues writes (PUT/POST/DELETE); every
+// other caller stays read-only.
+func (c *apiClient) doJSON(method, path string, body any, out any) error {
+	var reader io.Reader
+	if body != nil {
+		raw, err := json.Marshal(body)
+		if err != nil {
+			return err
+		}
+		reader = strings.NewReader(string(raw))
+	}
+	req, err := http.NewRequest(method, c.cfg.APIBase+path, reader)
 	if err != nil {
 		return err
 	}
 	req.Header.Set("Authorization", "Bearer "+c.accessToken())
 	req.Header.Set("User-Agent", browserUA)
 	req.Header.Set("Accept", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	resp, err := c.http.Do(req)
 	if err != nil {
 		return err
@@ -270,7 +290,7 @@ func (c *apiClient) get(path string, out any) error {
 	if !env.Success && env.Code != 0 {
 		return errors.New(env.Message)
 	}
-	if out != nil {
+	if out != nil && len(env.Data) > 0 && string(env.Data) != "null" {
 		return json.Unmarshal(env.Data, out)
 	}
 	return nil
@@ -426,7 +446,12 @@ func fetchQuote(code string) (Quote, error) {
 		v, _ := strconv.ParseFloat(strings.TrimSpace(parts[i]), 64)
 		return v
 	}
+	name := ""
+	if dec, derr := simplifiedchinese.GBK.NewDecoder().Bytes([]byte(parts[1])); derr == nil {
+		name = strings.TrimSpace(string(dec))
+	}
 	return Quote{
+		Name:      name,
 		Code:      code,
 		Price:     num(3),
 		PrevClose: num(4),
