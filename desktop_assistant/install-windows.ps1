@@ -24,6 +24,7 @@ if (-not (Test-Path $cfgPath)) {
   "llm_model": "",
   "llm_api_key": "",
   "voice": false,
+  "daily": true,
   "expanded": false,
   "topmost": true
 }

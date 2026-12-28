@@ -76,6 +76,14 @@ func newAssistantApp() *assistantApp {
 	}
 	a.proactive = newProactiveEngine(avatarBytes)
 	a.chat = []string{"小助理: 你好呀～我是 SelectStock 的桌面小助理。我会主动盯着持仓、止损/保本、委托和消息，有情况第一时间提醒你；也可以随时问我任何事。"}
+	// Restore recent conversation on restart so long-term memory is visible.
+	for _, t := range a.assistant.mem.recentTurns(8) {
+		prefix := "我: "
+		if t.Role == "assistant" {
+			prefix = "小助理: "
+		}
+		a.chat = append(a.chat, prefix+t.Text)
+	}
 	return a
 }
 
@@ -290,6 +298,11 @@ func (a *assistantApp) menu(m *ui.Menu) {
 	if m.Item("桌面主动提醒").Checked(a.cfg.notificationsOn()).Chosen() {
 		on := !a.cfg.notificationsOn()
 		a.cfg.Notify = &on
+		saveConfig(a.cfg)
+	}
+	if m.Item("每日例行安排").Checked(a.cfg.dailyOn()).Chosen() {
+		on := !a.cfg.dailyOn()
+		a.cfg.Daily = &on
 		saveConfig(a.cfg)
 	}
 	if m.Item("语音播报").Checked(voiceEnabled()).Chosen() {

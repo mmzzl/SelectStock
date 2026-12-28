@@ -285,6 +285,9 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 			Title: "你设的提醒到点了", Body: r.Text,
 		})
 	}
+	if a.cfg.dailyOn() {
+		events = append(events, dailyScheduler{}.due(time.Now(), snap, a.assistant.rules, a.assistant.mem)...)
+	}
 	if len(events) == 0 {
 		return
 	}
@@ -311,7 +314,7 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 				a.chat = a.chat[len(a.chat)-40:]
 			}
 			log.Printf("proactive [%s] %s | %s", ev.Level, ev.Title, ev.Body)
-			if voiceEnabled() && (ev.Level != "info" || strings.HasPrefix(ev.Key, "reminder:")) {
+			if voiceEnabled() && (ev.Level != "info" || strings.HasPrefix(ev.Key, "reminder:") || strings.HasPrefix(ev.Key, "daily:")) {
 				speakText(ev.Title + "。" + ev.Body)
 			}
 			if a.cfg.notificationsOn() && mygo.NotificationsSupported() {

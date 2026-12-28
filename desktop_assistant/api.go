@@ -38,6 +38,7 @@ type Config struct {
 	LLMAPIKey  string `json:"llm_api_key,omitempty"` // Bearer key for cloud OpenAI-compatible APIs
 	Notify     *bool  `json:"notify,omitempty"`      // desktop notifications on/off (default on)
 	Voice      *bool  `json:"voice,omitempty"`       // spoken replies / alerts (default on on Linux)
+	Daily      *bool  `json:"daily,omitempty"`       // fixed-time daily routines (default on)
 	X          int    `json:"x"`
 	Y          int    `json:"y"`
 	Expanded   bool   `json:"expanded"`
@@ -46,6 +47,10 @@ type Config struct {
 
 func (c Config) notificationsOn() bool {
 	return c.Notify == nil || *c.Notify
+}
+
+func (c Config) dailyOn() bool {
+	return c.Daily == nil || *c.Daily
 }
 
 func (c Config) consoleURL() string {
@@ -94,6 +99,13 @@ func loadConfig() Config {
 		cfg.LLMAPIKey = v
 	} else if cfg.LLMAPIKey == "" {
 		cfg.LLMAPIKey = os.Getenv("OPENAI_API_KEY")
+	}
+	if v := strings.TrimSpace(os.Getenv("SELECTSTOCK_DAILY")); v == "0" || strings.EqualFold(v, "off") {
+		off := false
+		cfg.Daily = &off
+	} else if v == "1" || strings.EqualFold(v, "on") {
+		on := true
+		cfg.Daily = &on
 	}
 	if cfg.APIBase == "" {
 		cfg.APIBase = apiBaseDefault

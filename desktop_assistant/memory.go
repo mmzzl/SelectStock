@@ -28,6 +28,12 @@ type LocalReminder struct {
 	Done      bool   `json:"done"`
 }
 
+const (
+	maxMemoryFacts   = 200
+	maxMemoryHistory = 200 // recent turns kept hot; older turns are archived
+	dailyDoneKeepDays = 14
+)
+
 // Memory is persisted per-user; it never touches the paper-trading book.
 type Memory struct {
 	mu        sync.Mutex      `json:"-"`
@@ -35,6 +41,7 @@ type Memory struct {
 	Facts     []string        `json:"facts"`
 	History   []ChatTurn      `json:"history"`
 	Reminders []LocalReminder `json:"reminders"`
+	DailyDone []string        `json:"daily_done,omitempty"` // "YYYY-MM-DD|task" dedup for daily routine
 	UpdatedAt string          `json:"updated_at"`
 }
 
@@ -53,6 +60,7 @@ func loadMemory() *Memory {
 			m.Facts = loaded.Facts
 			m.History = loaded.History
 			m.Reminders = loaded.Reminders
+			m.DailyDone = loaded.DailyDone
 		}
 	}
 	return m
@@ -64,10 +72,86 @@ func (m *Memory) save() {
 	m.saveLocked()
 }
 
+// saveLocked writes atomically (temp file + rename) so a crash or restart
+// mid-write can never truncate or corrupt long-term memory.
 func (m *Memory) saveLocked() {
 	m.UpdatedAt = time.Now().Format(time.RFC3339)
 	b, _ := json.MarshalIndent(m, "", "  ")
-	_ = os.WriteFile(memoryPath(), b, 0600)
+	p := memoryPath()
+	tmp := p + ".tmp"
+	if os.WriteFile(tmp, b, 0600) != nil {
+		return
+	}
+	_ = os.Rename(tmp, p)
+}
+
+// archiveTurns appends evicted turns to archive/YYYY-MM.jsonl so conversation
+// history is retained long-term even after it leaves the hot window.
+func archiveTurns(turns []ChatTurn) {
+	if len(turns) == 0 {
+		return
+	}
+	dir := filepath.Join(filepath.Dir(memoryPath()), "archive")
+	_ = os.MkdirAll(dir, 0700)
+	month := time.Now().Format("2006-01")
+	f, err := os.OpenFile(filepath.Join(dir, month+".jsonl"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0600)
+	if err != nil {
+		return
+	}
+	defer f.Close()
+	for _, t := range turns {
+		if b, err := json.Marshal(t); err == nil {
+			_, _ = f.Write(append(b, '\n'))
+		}
+	}
+}
+
+func (m *Memory) hasDailyDone(key string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.DailyDone {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Memory) markDailyDone(key string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, k := range m.DailyDone {
+		if k == key {
+			return
+		}
+	}
+	m.DailyDone = append(m.DailyDone, key)
+	// Keep only recent days so the file stays compact.
+	cutoff := time.Now().AddDate(0, 0, -dailyDoneKeepDays).Format("2006-01-02")
+	kept := m.DailyDone[:0]
+	for _, k := range m.DailyDone {
+		if len(k) >= 10 && k[:10] >= cutoff {
+			kept = append(kept, k)
+		}
+	}
+	m.DailyDone = kept
+	m.saveLocked()
+}
+
+// recentTurns returns the last n turns for restoring the chat window on start.
+func (m *Memory) recentTurns(n int) []ChatTurn {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if n <= 0 || len(m.History) == 0 {
+		return nil
+	}
+	start := len(m.History) - n
+	if start < 0 {
+		start = 0
+	}
+	out := make([]ChatTurn, len(m.History)-start)
+	copy(out, m.History[start:])
+	return out
 }
 
 // mood describes the assistant's current emotional tone from live account state.
@@ -118,8 +202,8 @@ func (m *Memory) extractFacts(q string) {
 		}
 	}
 	m.Facts = append(m.Facts, t)
-	if len(m.Facts) > 30 {
-		m.Facts = m.Facts[len(m.Facts)-30:]
+	if len(m.Facts) > maxMemoryFacts {
+		m.Facts = m.Facts[len(m.Facts)-maxMemoryFacts:]
 	}
 }
 
@@ -131,8 +215,9 @@ func (m *Memory) remember(q, ans string) {
 		ChatTurn{At: now, Role: "user", Text: q},
 		ChatTurn{At: now, Role: "assistant", Text: ans},
 	)
-	if len(m.History) > 20 {
-		m.History = m.History[len(m.History)-20:]
+	if len(m.History) > maxMemoryHistory {
+		archiveTurns(m.History[:len(m.History)-maxMemoryHistory])
+		m.History = m.History[len(m.History)-maxMemoryHistory:]
 	}
 	m.extractFacts(q)
 	m.saveLocked()

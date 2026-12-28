@@ -27,6 +27,7 @@ cat > dist/windows/config.example.json <<'EOF'
   "llm_model": "",
   "llm_api_key": "",
   "voice": false,
+  "daily": true,
   "expanded": false,
   "topmost": true
 }
