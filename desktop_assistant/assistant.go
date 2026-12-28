@@ -25,6 +25,12 @@ type ruleDigest struct {
 		StopPct             float64 `json:"stop_pct"`
 		MaxHoldTradingDays  int     `json:"max_hold_trading_days"`
 	} `json:"exit"`
+	Cost struct {
+		CommissionPct  float64 `json:"commission_pct"`
+		StampTaxPct    float64 `json:"stamp_tax_pct"`
+		TransferFeePct float64 `json:"transfer_fee_pct"`
+		SellTotalPct   float64 `json:"sell_total_pct"`
+	} `json:"cost"`
 }
 
 // builtinRuleDigest mirrors paper_book_rules.json (ACTIVE 2026-11-12 /
@@ -40,6 +46,7 @@ func builtinRuleDigest() ruleDigest {
 	r.Account.MaxPositions = 1
 	r.Exit.StopPct = -0.05
 	r.Exit.MaxHoldTradingDays = 10
+	r.Cost.SellTotalPct = 0.001
 	return r
 }
 
@@ -71,15 +78,21 @@ var codePattern = regexp.MustCompile(`\b(\d{6})\b`)
 // live SelectStock snapshot, authoritative paper-book rules, long-term memory,
 // and an optional local LLM brain with a whitelisted tool protocol.
 type Assistant struct {
-	rules ruleDigest
-	mem   *Memory
-	brain *Brain
+	rules  ruleDigest
+	mem    *Memory
+	brain  *Brain
+	client *apiClient
 }
 
 func newAssistant(cfg Config) *Assistant {
+	if cfg.APIBase == "" {
+		cfg.APIBase = apiBaseDefault
+	}
 	rules := loadRuleDigest()
 	mem := loadMemory()
-	return &Assistant{rules: rules, mem: mem, brain: newBrain(mem, rules, cfg)}
+	a := &Assistant{rules: rules, mem: mem, brain: newBrain(mem, rules, cfg), client: newAPIClient(cfg)}
+	a.brain.advice = func(s *Snapshot, code string) string { return a.BuildAdvice(s, code) }
+	return a
 }
 
 // ReplyWithAction tries the LLM brain first (with tool calls), then falls back
@@ -88,6 +101,17 @@ func (a *Assistant) ReplyWithAction(q string, s *Snapshot) (string, *ProposedAct
 	q = strings.TrimSpace(q)
 	if q == "" {
 		return "嗯？我在这儿呢，想问点什么呀～", nil
+	}
+	// Professional analysis questions are answered deterministically from live
+	// data (technical stats + rules + risk/reward): faster and never invented.
+	if isAdviceQuery(q) {
+		code := ""
+		if m := codePattern.FindString(q); m != "" {
+			code = m
+		}
+		ans := a.BuildAdvice(s, code)
+		a.mem.remember(q, ans)
+		return ans, nil
 	}
 	if ans, act := a.brain.Reply(q, s); ans != "" {
 		a.mem.remember(q, ans)
@@ -117,6 +141,15 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 	// 1. Greeting / capability
 	if has("你好", "hi", "hello", "在吗", "早", "晚上好") {
 		return "在的在的～我是 SelectStock 的小助理，持仓、盈亏、明日委托、盯价、消息、规则、系统状态都可以问我，直接说就行。"
+	}
+
+	// 1.5 Professional analysis (technical + rule constraints + risk/reward).
+	if isAdviceQuery(q) {
+		code := ""
+		if m := codePattern.FindString(q); m != "" {
+			code = m
+		}
+		return a.BuildAdvice(s, code)
 	}
 	if has("能做什么", "帮助", "help", "怎么用", "功能") {
 		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态。试试问我「现在赚了多少」或「明天买什么」～"

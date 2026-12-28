@@ -29,6 +29,7 @@ type Brain struct {
 	Client *http.Client
 	mem    *Memory
 	rules  ruleDigest
+	advice func(*Snapshot, string) string // deterministic analysis tool (read-only)
 }
 
 func newBrain(mem *Memory, rules ruleDigest, cfg Config) *Brain {
@@ -148,6 +149,7 @@ var allowedTools = map[string]bool{
 	"open_console":     true,
 	"set_reminder":     true,
 	"speak":            true,
+	"analyze_holding":  true,
 }
 
 // Reply runs up to two LLM turns: decide (optionally call a whitelisted tool),
@@ -308,6 +310,11 @@ func (b *Brain) runTool(name string, args map[string]any, s *Snapshot, q string)
 			speakText(text)
 		}
 		return "已播报", nil
+	case "analyze_holding":
+		if b.advice != nil {
+			return b.advice(s, strArg(args, "code")), nil
+		}
+		return "分析数据暂时不可用", nil
 	}
 	return "未知工具", nil
 }

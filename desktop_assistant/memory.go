@@ -299,6 +299,7 @@ func (m *Memory) systemPrompt(s *Snapshot, rules ruleDigest) string {
 	b.WriteString(`
 【可用工具（白名单，均为只读或本地 UI 动作；严禁任何下单、改账本、转账类操作）】
 - get_state / get_order / get_target / get_ledger / get_messages / get_news / get_metrics / get_quote：需要更细数据时调用
+- analyze_holding：用户问专业建议/分析/诊断/怎么看/该不该/走势时调用，参数 {"code":"可选6位代码"}，返回技术面+规则约束+风险收益的分析结果；必须基于它回答，不要自己编造均线或支撑压力数字
 - open_console：用户明确想打开控制台时调用（仅提议，界面会请用户确认）
 - set_reminder：用户要求定时/稍后提醒时调用，参数 {"text":"...","due_at":"RFC3339时间"}
 - speak：用户要求念出来时调用，参数 {"text":"要播报的中文"}

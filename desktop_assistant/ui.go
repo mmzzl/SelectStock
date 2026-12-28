@@ -476,6 +476,12 @@ func (a *assistantApp) viewExpanded(c *ui.Context) {
 				if a.voiceListening {
 					voiceLabel = "听…"
 				}
+				ui.Button(c, "分析").FontSize(11).Padding(6, 8).
+					Background(ui.RGBA(255, 255, 255, 0.09)).TextColor(inkLight).
+					OnClick(func() {
+						a.input = "帮我分析一下当前持仓"
+						a.send()
+					})
 				ui.Button(c, voiceLabel).FontSize(11).Padding(6, 8).
 					Background(ui.RGBA(255, 255, 255, 0.09)).TextColor(inkLight).
 					OnClick(a.listenAndSend)
