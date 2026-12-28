@@ -1,0 +1,259 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const rulesPath = "/data/work/SelectStock/config/paper_book_rules.json"
+
+type ruleDigest struct {
+	Version  string  `json:"version"`
+	Revision string  `json:"revision"`
+	Status   string  `json:"status"`
+	Account  struct {
+		Capital     float64 `json:"capital"`
+		MaxPositions int     `json:"max_positions"`
+		Note        string  `json:"note"`
+	} `json:"account"`
+	Exit struct {
+		StopPct             float64 `json:"stop_pct"`
+		MaxHoldTradingDays  int     `json:"max_hold_trading_days"`
+	} `json:"exit"`
+}
+
+// builtinRuleDigest mirrors paper_book_rules.json (ACTIVE 2026-11-12 /
+// revision 2026-12-16-rangepricing) for Windows/remote clients that have no
+// local copy of the host's rules file. It is read-only reference data only.
+func builtinRuleDigest() ruleDigest {
+	r := ruleDigest{
+		Version:  "2026-11-12",
+		Revision: "2026-12-16-rangepricing",
+		Status:   "ACTIVE",
+	}
+	r.Account.Capital = 25000
+	r.Account.MaxPositions = 1
+	r.Exit.StopPct = -0.05
+	r.Exit.MaxHoldTradingDays = 10
+	return r
+}
+
+func loadRuleDigest() ruleDigest {
+	r := builtinRuleDigest()
+	// Candidate paths: explicit env, next to the executable, then Linux host.
+	paths := []string{}
+	if v := os.Getenv("SELECTSTOCK_RULES_PATH"); v != "" {
+		paths = append(paths, v)
+	}
+	if exe, err := os.Executable(); err == nil {
+		paths = append(paths, filepath.Join(filepath.Dir(exe), "paper_book_rules.json"))
+	}
+	paths = append(paths, rulesPath)
+	for _, p := range paths {
+		if b, err := os.ReadFile(p); err == nil {
+			var loaded ruleDigest
+			if json.Unmarshal(b, &loaded) == nil && loaded.Version != "" {
+				return loaded
+			}
+		}
+	}
+	return r
+}
+
+var codePattern = regexp.MustCompile(`\b(\d{6})\b`)
+
+// Assistant is a friendly, read-only personal assistant grounded in the
+// live SelectStock snapshot, authoritative paper-book rules, long-term memory,
+// and an optional local LLM brain with a whitelisted tool protocol.
+type Assistant struct {
+	rules ruleDigest
+	mem   *Memory
+	brain *Brain
+}
+
+func newAssistant(cfg Config) *Assistant {
+	rules := loadRuleDigest()
+	mem := loadMemory()
+	return &Assistant{rules: rules, mem: mem, brain: newBrain(mem, rules, cfg)}
+}
+
+// ReplyWithAction tries the LLM brain first (with tool calls), then falls back
+// to deterministic local rules. It never touches the paper-trading book.
+func (a *Assistant) ReplyWithAction(q string, s *Snapshot) (string, *ProposedAction) {
+	q = strings.TrimSpace(q)
+	if q == "" {
+		return "嗯？我在这儿呢，想问点什么呀～", nil
+	}
+	if ans, act := a.brain.Reply(q, s); ans != "" {
+		a.mem.remember(q, ans)
+		return ans, act
+	}
+	ans := a.localReply(q, s)
+	a.mem.remember(q, ans)
+	return ans, nil
+}
+
+func (a *Assistant) Reply(q string, s *Snapshot) string {
+	ans, _ := a.ReplyWithAction(q, s)
+	return ans
+}
+
+func (a *Assistant) localReply(q string, s *Snapshot) string {
+	t := strings.ToLower(q)
+	has := func(words ...string) bool {
+		for _, w := range words {
+			if strings.Contains(t, strings.ToLower(w)) {
+				return true
+			}
+		}
+		return false
+	}
+
+	// 1. Greeting / capability
+	if has("你好", "hi", "hello", "在吗", "早", "晚上好") {
+		return "在的在的～我是 SelectStock 的小助理，持仓、盈亏、明日委托、盯价、消息、规则、系统状态都可以问我，直接说就行。"
+	}
+	if has("能做什么", "帮助", "help", "怎么用", "功能") {
+		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态。试试问我「现在赚了多少」或「明天买什么」～"
+	}
+	if has("时间", "几点", "日期", "今天几号") {
+		return "现在是 " + time.Now().Format("2006-01-02 15:04:05") + "，盘中我每 30 秒会刷一次数据哦。"
+	}
+
+	// 2. Account / PnL / position
+	if has("持仓", "买了什么", "手里", "账户", "权益", "总资产", "多少钱", "现金", "仓位") ||
+		(has("赚", "亏", "盈", "浮盈", "收益", "赔") && !has("规则", "怎么")) {
+		if !s.APIOnline {
+			return "8010 接口暂时连不上，我现在拿不到账本数据…等它恢复我再告诉你。"
+		}
+		lines := s.SummaryLines()
+		return "看了一眼账本～\n" + strings.Join(lines[:min(len(lines), 3)], "\n")
+	}
+
+	// 3. Tomorrow's order / buy plan
+	if has("明天", "明日", "委托", "买单", "低吸", "挂单价", "买什么", "下一交易日") {
+		if s.Order.Code == "" {
+			return "明天暂时没有生成委托单，等 17:50 的调度跑完我再看看～"
+		}
+		return fmt.Sprintf("明日委托：%s，限价 %.2f 元，计划 %d 股（约 ¥%.0f），信号日 %s 收盘 %.2f 元。\n口径是信号日收盘×(1-2%%) 的保守低吸，最终挂单以 range_pricing 实时估值为准。",
+			s.Order.Code, s.Order.LimitPrice, s.Order.Qty, s.Order.Amount,
+			s.Order.SignalDay, s.Order.PriceBaseClose)
+	}
+
+	// 4. Watch target / watchlist
+	if has("盯价", "目标", "观察池", "watch", "看池") {
+		if s.Target.Code == "" {
+			return "今天没有盯价目标，可能已经处理完或空仓中～"
+		}
+		var b strings.Builder
+		fmt.Fprintf(&b, "盯价目标 %s：昨收 %.2f，低吸参考 %.2f，计划 %d 股。",
+			s.Target.Code, s.Target.PriceBaseClose, s.Target.LimitPrice, s.Target.QtyHint)
+		if len(s.Target.WatchList) > 0 {
+			b.WriteString("\n观察池前几名：")
+			for i, w := range s.Target.WatchList {
+				if i >= 4 {
+					break
+				}
+				fmt.Fprintf(&b, "\n%d. %s  %.2f（挂 %.2f）", w.Rank, w.Code, w.SignalClose, w.LimitPrice)
+			}
+		}
+		return b.String()
+	}
+
+	// 5. Ledger / trades
+	if has("流水", "成交", "交易记录", "历史", "最近买卖", "账本") {
+		if len(s.Ledger) == 0 {
+			return "最近没有读到成交流水～"
+		}
+		var b strings.Builder
+		b.WriteString("最近几笔流水：")
+		for i, r := range s.Ledger {
+			if i >= 4 {
+				break
+			}
+			fmt.Fprintf(&b, "\n%s %s %s %.2f×%d", r.Date, r.Code, r.Action, r.Price, r.Qty)
+		}
+		return b.String()
+	}
+
+	// 6. News (check before 站内信: "消息面" contains "消息")
+	if has("新闻", "消息面", "利好", "利空", "风险", "公告") {
+		c := s.News.Counts
+		if s.News.Day == "" {
+			return "今天还没读到消息面汇总，稍后再问我吧～"
+		}
+		stale := ""
+		if s.News.Stale > 0 {
+			stale = fmt.Sprintf("（滞后 %d 天）", s.News.Stale)
+		}
+		return fmt.Sprintf("%s 消息面%s：利好 %d、利空 %d、风险 %d、关注 %d 条。要细看哪一类可以打开控制台～",
+			s.News.Day, stale, c.Bullish, c.Bearish, c.Risk, c.Watch)
+	}
+
+	// 7. Messages / notifications
+	if has("消息", "通知", "提醒", "未读", "站内信") {
+		if len(s.Messages) == 0 {
+			return "站内信是空的，暂时没有新提醒～"
+		}
+		var b strings.Builder
+		b.WriteString("最新站内信：")
+		for i, m := range s.Messages {
+			if i >= 3 {
+				break
+			}
+			status := "未读"
+			if m.ReadStatus {
+				status = "已读"
+			}
+			fmt.Fprintf(&b, "\n[%s] %s：%s", status, m.Title, m.Content)
+		}
+		return b.String()
+	}
+
+	// 8. Rules (authoritative JSON)
+	if has("规则", "口径", "止损", "止盈", "几天", "本金", "最大持仓", "t+1", "t＋1") {
+		r := a.rules
+		return fmt.Sprintf("现行真源 paper_book_rules.json（version %s / %s）：\n本金 ¥%.0f，单票串行最多同时持 %d 只（清仓当日可按观察池接续买 1 只）；止损 %.0f%%；盘中到保本价可分批止盈；最多持仓 %d 个交易日；A 股 T+1 买入当日不可卖。",
+			r.Version, r.Revision, r.Account.Capital, r.Account.MaxPositions,
+			r.Exit.StopPct*100, r.Exit.MaxHoldTradingDays)
+	}
+
+	// 9. System status
+	if has("系统", "服务", "状态", "cpu", "内存", "磁盘", "健康", "8010", "api") {
+		if !s.APIOnline {
+			return "8010 目前连不上，我暂时只好看家了…"
+		}
+		m, _ := json.Marshal(s.Metrics)
+		return "8010 API 在线，数据每 30 秒刷新一次。系统指标：" + string(m)
+	}
+
+	// 10. Specific 6-digit code
+	if m := codePattern.FindStringSubmatch(q); len(m) > 1 {
+		code := m[1]
+		if s.HasQuote && s.Quote.Code == code {
+			return fmt.Sprintf("%s 现价 %.2f，涨跌幅 %+.2f%%，今日 %.2f~%.2f。",
+				code, s.Quote.Price, s.Quote.ChangePct, s.Quote.Low, s.Quote.High)
+		}
+		for _, w := range s.Target.WatchList {
+			if w.Code == code {
+				return fmt.Sprintf("%s 在观察池第 %d 名，信号日收盘 %.2f，低吸参考 %.2f。",
+					code, w.Rank, w.SignalClose, w.LimitPrice)
+			}
+		}
+		return "我这边看到的代码是 " + code + "，但它不在当前持仓或观察池里～可以让我查大盘或账本。"
+	}
+
+	return "嗯…这个问题我暂时没把握，不想乱编数据误导你。可以问我持仓、盈亏、明日委托、盯价、流水、消息、规则或服务状态，我都很擅长～"
+}
+
+func min(a, b int) int {
+	if a < b {
+		return a
+	}
+	return b
+}

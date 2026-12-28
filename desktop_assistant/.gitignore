@@ -1,0 +1,12 @@
+# 本地编译产物（由 build.sh 生成，不入库）
+/selectstock-assistant
+/selectstock-assistant.exe
+/dist/
+
+# 语音识别本地虚拟环境与缓存
+/voice/.venv/
+__pycache__/
+*.py[cod]
+
+# 立绘原始生成图（运行时使用 assets/mascot.png 与 assets/avatar.png）
+/assets/A_cute_original_anime_style_de_2026-12-28T10-44-59.png

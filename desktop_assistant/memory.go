@@ -1,0 +1,226 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+)
+
+const defaultPersona = "你是 SelectStock 的桌面小助理，一位 MyGO!!!!! 气质的看板娘：语气温柔、简洁、略带一点害羞，称呼对方「你」，偶尔用「～」收尾。" +
+	"你只依据下面给出的实时数据与真源规则回答，绝不编造数字、绝不给出具体买卖指令、绝不声称自己改了账本。" +
+	"如果数据不足就直说「我这边看不到」，不要猜。回答控制在 2~4 句，像聊天而不是写报告。"
+
+type ChatTurn struct {
+	At   string `json:"at"`
+	Role string `json:"role"`
+	Text string `json:"text"`
+}
+
+type LocalReminder struct {
+	ID        string `json:"id"`
+	Text      string `json:"text"`
+	DueAt     string `json:"due_at,omitempty"`
+	CreatedAt string `json:"created_at"`
+	Done      bool   `json:"done"`
+}
+
+// Memory is persisted per-user; it never touches the paper-trading book.
+type Memory struct {
+	mu        sync.Mutex      `json:"-"`
+	Persona   string          `json:"persona"`
+	Facts     []string        `json:"facts"`
+	History   []ChatTurn      `json:"history"`
+	Reminders []LocalReminder `json:"reminders"`
+	UpdatedAt string          `json:"updated_at"`
+}
+
+func memoryPath() string {
+	return filepath.Join(filepath.Dir(configPath()), "memory.json")
+}
+
+func loadMemory() *Memory {
+	m := &Memory{Persona: defaultPersona}
+	if b, err := os.ReadFile(memoryPath()); err == nil {
+		var loaded Memory
+		if json.Unmarshal(b, &loaded) == nil {
+			if loaded.Persona != "" {
+				m.Persona = loaded.Persona
+			}
+			m.Facts = loaded.Facts
+			m.History = loaded.History
+			m.Reminders = loaded.Reminders
+		}
+	}
+	return m
+}
+
+func (m *Memory) save() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.saveLocked()
+}
+
+func (m *Memory) saveLocked() {
+	m.UpdatedAt = time.Now().Format(time.RFC3339)
+	b, _ := json.MarshalIndent(m, "", "  ")
+	_ = os.WriteFile(memoryPath(), b, 0600)
+}
+
+// mood describes the assistant's current emotional tone from live account state.
+func (m *Memory) mood(s *Snapshot, rules ruleDigest) string {
+	if !s.APIOnline {
+		return "有点担心：数据源暂时连不上，语气要稳住并主动说明在重试。"
+	}
+	h := s.State.Holding
+	if h.Qty <= 0 {
+		return "平静待命：当前空仓，可以轻快些，留意明日委托。"
+	}
+	amt, pct := s.PnL()
+	stopPct := rules.Exit.StopPct
+	if stopPct >= 0 {
+		stopPct = -0.05
+	}
+	stopPrice := h.CostBasis * (1 + stopPct)
+	if s.HasQuote && s.Quote.Price <= stopPrice*1.02 {
+		return "紧张：现价逼近或触及止损线，语气要认真、简洁，提醒按真源口径处理。"
+	}
+	if amt > 0 {
+		return fmt.Sprintf("开心：持仓浮盈 %+.2f 元（%+.2f%%），语气可以轻快温柔，但不鼓动加仓。", amt, pct)
+	}
+	return "平和：持仓小幅浮亏，客观说明即可，不渲染情绪。"
+}
+
+// extractFacts stores durable user preferences only when explicitly signalled.
+var factSignals = []string{"记住", "记一下", "记下来", "以后", "我偏好", "我喜欢", "我不喜欢", "别再", "提醒我"}
+
+func (m *Memory) extractFacts(q string) {
+	t := strings.TrimSpace(q)
+	if t == "" || len(t) > 120 {
+		return
+	}
+	hit := false
+	for _, sig := range factSignals {
+		if strings.Contains(t, sig) {
+			hit = true
+			break
+		}
+	}
+	if !hit {
+		return
+	}
+	for _, f := range m.Facts {
+		if f == t {
+			return
+		}
+	}
+	m.Facts = append(m.Facts, t)
+	if len(m.Facts) > 30 {
+		m.Facts = m.Facts[len(m.Facts)-30:]
+	}
+}
+
+func (m *Memory) remember(q, ans string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	now := time.Now().Format(time.RFC3339)
+	m.History = append(m.History,
+		ChatTurn{At: now, Role: "user", Text: q},
+		ChatTurn{At: now, Role: "assistant", Text: ans},
+	)
+	if len(m.History) > 20 {
+		m.History = m.History[len(m.History)-20:]
+	}
+	m.extractFacts(q)
+	m.saveLocked()
+}
+
+func (m *Memory) addReminder(text string, dueAt string) LocalReminder {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	r := LocalReminder{
+		ID:        fmt.Sprintf("r%d", time.Now().UnixNano()),
+		Text:      text,
+		DueAt:     dueAt,
+		CreatedAt: time.Now().Format(time.RFC3339),
+	}
+	m.Reminders = append(m.Reminders, r)
+	if len(m.Reminders) > 30 {
+		m.Reminders = m.Reminders[len(m.Reminders)-30:]
+	}
+	m.saveLocked()
+	return r
+}
+
+// dueReminders returns reminders whose DueAt has passed and marks them done.
+func (m *Memory) dueReminders(now time.Time) []LocalReminder {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var due []LocalReminder
+	changed := false
+	for i := range m.Reminders {
+		r := &m.Reminders[i]
+		if r.Done || r.DueAt == "" {
+			continue
+		}
+		t, err := time.Parse(time.RFC3339, r.DueAt)
+		if err == nil && !now.Before(t) {
+			r.Done = true
+			due = append(due, *r)
+			changed = true
+		}
+	}
+	if changed {
+		m.saveLocked()
+	}
+	return due
+}
+
+// systemPrompt grounds the model in real-time data, authoritative rules,
+// durable memory, persona/mood, and the whitelisted tool protocol.
+func (m *Memory) systemPrompt(s *Snapshot, rules ruleDigest) string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var b strings.Builder
+	b.WriteString(m.Persona)
+	b.WriteString("\n\n【当前情绪】")
+	b.WriteString(m.mood(s, rules))
+	b.WriteString("\n\n【真源规则 paper_book_rules.json】")
+	fmt.Fprintf(&b, "version %s / revision %s；本金 ¥%.0f；单票串行最多同时持 %d 只（清仓当日可接续买 1 只）；止损 %.0f%%（先挂触发现价×1.005限价单，14:57 兜底）；盘中到保本价可分批止盈；最多持仓 %d 个交易日；A 股 T+1。",
+		rules.Version, rules.Revision, rules.Account.Capital, rules.Account.MaxPositions,
+		rules.Exit.StopPct*100, rules.Exit.MaxHoldTradingDays)
+	b.WriteString("\n\n【实时快照（只可读，勿编造）】\n")
+	b.WriteString(strings.Join(s.SummaryLines(), "\n"))
+	if s.HasQuote {
+		fmt.Fprintf(&b, "\n行情时间 %s，最高 %.2f，最低 %.2f，涨跌 %+.2f%%", s.Quote.Time, s.Quote.High, s.Quote.Low, s.Quote.ChangePct)
+	}
+	if len(m.Facts) > 0 {
+		b.WriteString("\n\n【用户偏好 / 长期记忆】\n- ")
+		b.WriteString(strings.Join(m.Facts, "\n- "))
+	}
+	if len(m.History) > 0 {
+		b.WriteString("\n\n【最近对话】\n")
+		start := len(m.History) - 8
+		if start < 0 {
+			start = 0
+		}
+		for _, h := range m.History[start:] {
+			fmt.Fprintf(&b, "%s: %s\n", h.Role, h.Text)
+		}
+	}
+	b.WriteString(`
+【可用工具（白名单，均为只读或本地 UI 动作；严禁任何下单、改账本、转账类操作）】
+- get_state / get_order / get_target / get_ledger / get_messages / get_news / get_metrics / get_quote：需要更细数据时调用
+- open_console：用户明确想打开控制台时调用（仅提议，界面会请用户确认）
+- set_reminder：用户要求定时/稍后提醒时调用，参数 {"text":"...","due_at":"RFC3339时间"}
+- speak：用户要求念出来时调用，参数 {"text":"要播报的中文"}
+
+【输出格式】只输出一个 JSON 对象，不要 markdown、不要多余文字：
+需要工具时：{"tool":"工具名","args":{...},"reply":"给用户的一句简短说明"}
+直接回答时：{"tool":"","reply":"回答内容"}
+严禁在 reply 中给出「买/卖某股、挂某价」这类具体交易指令，只能复述真源口径与实时数据。`)
+	return b.String()
+}
