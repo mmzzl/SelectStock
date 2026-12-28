@@ -54,6 +54,9 @@ type assistantApp struct {
 	status string
 }
 
+// activeAssistant lets main() release external tool processes on exit.
+var activeAssistant *Assistant
+
 func newAssistantApp() *assistantApp {
 	cfg := loadConfig()
 	a := &assistantApp{
@@ -61,6 +64,7 @@ func newAssistantApp() *assistantApp {
 		assistant: newAssistant(cfg),
 		status:    "连接中…",
 	}
+	activeAssistant = a.assistant
 	a.client = newAPIClient(a.cfg)
 	a.expanded = a.cfg.Expanded || os.Getenv("SELECTSTOCK_ASSISTANT_EXPANDED") == "1"
 	if b, err := assets.ReadFile("assets/mascot.png"); err == nil {

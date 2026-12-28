@@ -12,7 +12,11 @@ func main() {
 		a := newAssistantApp()
 		a.start()
 	})
-	if err := mygo.App.Run(); err != nil {
+	err := mygo.App.Run()
+	if activeAssistant != nil {
+		activeAssistant.Close()
+	}
+	if err != nil {
 		log.Fatal(err)
 	}
 }

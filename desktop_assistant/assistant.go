@@ -78,10 +78,12 @@ var codePattern = regexp.MustCompile(`\b(\d{6})\b`)
 // live SelectStock snapshot, authoritative paper-book rules, long-term memory,
 // and an optional local LLM brain with a whitelisted tool protocol.
 type Assistant struct {
-	rules  ruleDigest
-	mem    *Memory
-	brain  *Brain
-	client *apiClient
+	rules      ruleDigest
+	mem        *Memory
+	brain      *Brain
+	client     *apiClient
+	mcp        *mcpManager
+	consoleURL string
 }
 
 func newAssistant(cfg Config) *Assistant {
@@ -90,9 +92,23 @@ func newAssistant(cfg Config) *Assistant {
 	}
 	rules := loadRuleDigest()
 	mem := loadMemory()
-	a := &Assistant{rules: rules, mem: mem, brain: newBrain(mem, rules, cfg), client: newAPIClient(cfg)}
+	a := &Assistant{rules: rules, mem: mem, brain: newBrain(mem, rules, cfg), client: newAPIClient(cfg), consoleURL: cfg.consoleURL()}
 	a.brain.advice = func(s *Snapshot, code string) string { return a.BuildAdvice(s, code) }
+	// External MCP tools (e.g. browser-mcp): start lazily in the background so
+	// window creation is never blocked by a slow server.
+	a.mcp = newMCPManager(cfg.MCPServers)
+	a.brain.mcp = a.mcp
+	if a.mcp.hasServers() {
+		go a.mcp.refresh()
+	}
 	return a
+}
+
+// Close releases external tool processes (called when the assistant exits).
+func (a *Assistant) Close() {
+	if a.mcp != nil {
+		a.mcp.Close()
+	}
 }
 
 // ReplyWithAction tries the LLM brain first (with tool calls), then falls back
@@ -110,6 +126,12 @@ func (a *Assistant) ReplyWithAction(q string, s *Snapshot) (string, *ProposedAct
 			code = m
 		}
 		ans := a.BuildAdvice(s, code)
+		a.mem.remember(q, ans)
+		return ans, nil
+	}
+	// Explicit "open/screenshot this URL" requests go straight to browser-mcp
+	// so they work deterministically even when the LLM is slow or offline.
+	if ans, ok := a.tryBrowserCommand(q); ok {
 		a.mem.remember(q, ans)
 		return ans, nil
 	}
@@ -140,7 +162,7 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 
 	// 1. Greeting / capability
 	if has("你好", "hi", "hello", "在吗", "早", "晚上好") {
-		return "在的在的～我是 SelectStock 的小助理，持仓、盈亏、明日委托、盯价、消息、规则、系统状态都可以问我，直接说就行。"
+		return "在的在的～我是 SelectStock 的小助理，持仓、盈亏、明日委托、盯价、消息、规则、系统状态都可以问我，也可以让我「打开某个网址」「截个图」用浏览器帮你看看，直接说就行。"
 	}
 
 	// 1.5 Professional analysis (technical + rule constraints + risk/reward).
@@ -152,7 +174,7 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 		return a.BuildAdvice(s, code)
 	}
 	if has("能做什么", "帮助", "help", "怎么用", "功能") {
-		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态。试试问我「现在赚了多少」或「明天买什么」～"
+		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态；还可以调用浏览器工具（browser-mcp）帮你打开网页、截图、点击。试试「现在赚了多少」或者「打开 https://www.luro.uno 并截图」～"
 	}
 	if has("时间", "几点", "日期", "今天几号") {
 		return "现在是 " + time.Now().Format("2006-01-02 15:04:05") + "，盘中我每 30 秒会刷一次数据哦。"
@@ -282,6 +304,83 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 	}
 
 	return "嗯…这个问题我暂时没把握，不想乱编数据误导你。可以问我持仓、盈亏、明日委托、盯价、流水、消息、规则或服务状态，我都很擅长～"
+}
+
+var urlPattern = regexp.MustCompile(`https?://[^\s，。；、）)"'<>]+`)
+
+// domainPattern matches bare host names like "example.com" or "www.luro.uno/x"
+// (restricted to common web TLDs so file names such as rules.json never match).
+var domainPattern = regexp.MustCompile(`(?i)\b((?:[a-z0-9-]+\.)+(?:com|cn|net|org|io|dev|app|uno|top|xyz|info|me|co|gov|edu|cc|tv|ai|tech|site|online|shop|cloud|link|vip|pro|hk|tw)(?:/[^\s，。；、）)"'<>]*)?)\b`)
+
+func queryHas(q string, words ...string) bool {
+	for _, w := range words {
+		if strings.Contains(q, w) {
+			return true
+		}
+	}
+	return false
+}
+
+// tryBrowserCommand handles explicit URL commands via the browser MCP server.
+func (a *Assistant) tryBrowserCommand(q string) (string, bool) {
+	if a.mcp == nil || !a.mcp.hasServer("browser") {
+		return "", false
+	}
+	lower := strings.ToLower(q)
+	wantShot := queryHas(lower, "截图", "截个图", "截屏", "拍个", "拍一张")
+	browseWords := queryHas(lower, "打开", "访问", "看看", "浏览", "看一下", "上一下", "进入", "标题", "浏览器", "网页", "网站", "页面")
+	url := ""
+	if m := urlPattern.FindString(q); m != "" && (wantShot || browseWords) {
+		url = strings.TrimRight(m, ".")
+	}
+	if url == "" && browseWords && !queryHas(lower, "控制台", "持仓", "账本", "委托") {
+		if m := domainPattern.FindStringSubmatch(q); len(m) > 1 {
+			url = "https://" + strings.TrimRight(m[1], ".")
+		}
+	}
+	if url == "" && strings.Contains(q, "控制台") && (wantShot || queryHas(lower, "打开", "看看", "访问")) {
+		url = a.consoleURL
+	}
+	if url == "" {
+		return "", false
+	}
+	wantBrowse := wantShot || browseWords
+	if !wantBrowse {
+		return "", false
+	}
+	nav, err := a.mcp.Call("mcp_browser_navigate", map[string]any{"url": url})
+	if err != nil {
+		return "浏览器没能打开这个网址…" + err.Error(), true
+	}
+	title := pageTitle(nav)
+	headline := "已经用浏览器打开 " + url
+	if title != "" {
+		headline += "，页面标题是「" + title + "」"
+	}
+	if !wantShot {
+		return headline + "～", true
+	}
+	path := filepath.Join(shotsDir(), "shot-"+time.Now().Format("20060102-150405")+".png")
+	if _, err := a.mcp.Call("mcp_browser_screenshot", map[string]any{"save_path": path, "full_page": true}); err != nil {
+		return headline + "，但截图失败了：" + err.Error(), true
+	}
+	return headline + "，整页截图已保存到 " + path + "～", true
+}
+
+// pageTitle extracts the title from browser_navigate's structured JSON result
+// ({"title":"...","url":"..."}), falling back to the raw text.
+func pageTitle(result string) string {
+	start := strings.Index(result, "{")
+	end := strings.LastIndex(result, "}")
+	if start >= 0 && end > start {
+		var v struct {
+			Title string `json:"title"`
+		}
+		if json.Unmarshal([]byte(result[start:end+1]), &v) == nil && v.Title != "" {
+			return v.Title
+		}
+	}
+	return ""
 }
 
 func min(a, b int) int {

@@ -39,8 +39,11 @@ type Config struct {
 	Notify     *bool  `json:"notify,omitempty"`      // desktop notifications on/off (default on)
 	Voice      *bool  `json:"voice,omitempty"`       // spoken replies / alerts (default on on Linux)
 	Daily      *bool  `json:"daily,omitempty"`       // fixed-time daily routines (default on)
-	X          int    `json:"x"`
-	Y          int    `json:"y"`
+	// MCPServers lists external stdio MCP tools (e.g. browser-mcp). Absent
+	// key = auto-detect browser-mcp on this machine; {} = no external tools.
+	MCPServers map[string]MCPServerConfig `json:"mcp_servers,omitempty"`
+	X          int                        `json:"x"`
+	Y          int                        `json:"y"`
 	Expanded   bool   `json:"expanded"`
 	TopMost    bool   `json:"topmost"`
 }
@@ -113,6 +116,9 @@ func loadConfig() Config {
 	if cfg.AdminID == "" {
 		cfg.AdminID = adminUserIDDef
 	}
+	if cfg.MCPServers == nil {
+		cfg.MCPServers = defaultMCPServers()
+	}
 	return cfg
 }
 
@@ -136,6 +142,9 @@ func saveConfig(cfg Config) {
 			cfg.LLMURL = disk.LLMURL
 			cfg.LLMModel = disk.LLMModel
 			cfg.LLMAPIKey = disk.LLMAPIKey
+			if disk.MCPServers != nil {
+				cfg.MCPServers = disk.MCPServers
+			}
 		}
 	}
 	out, _ := json.MarshalIndent(cfg, "", "  ")

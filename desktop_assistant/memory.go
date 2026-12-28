@@ -267,6 +267,12 @@ func (m *Memory) dueReminders(now time.Time) []LocalReminder {
 // systemPrompt grounds the model in real-time data, authoritative rules,
 // durable memory, persona/mood, and the whitelisted tool protocol.
 func (m *Memory) systemPrompt(s *Snapshot, rules ruleDigest) string {
+	return m.systemPromptWith(s, rules, "")
+}
+
+// systemPromptWith additionally injects extra tool docs (e.g. external MCP
+// tools) right before the output-format block, where models attend best.
+func (m *Memory) systemPromptWith(s *Snapshot, rules ruleDigest, extraTools string) string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var b strings.Builder
@@ -304,6 +310,7 @@ func (m *Memory) systemPrompt(s *Snapshot, rules ruleDigest) string {
 - set_reminder：用户要求定时/稍后提醒时调用，参数 {"text":"...","due_at":"RFC3339时间"}
 - speak：用户要求念出来时调用，参数 {"text":"要播报的中文"}
 
+` + extraTools + `
 【输出格式】只输出一个 JSON 对象，不要 markdown、不要多余文字：
 需要工具时：{"tool":"工具名","args":{...},"reply":"给用户的一句简短说明"}
 直接回答时：{"tool":"","reply":"回答内容"}

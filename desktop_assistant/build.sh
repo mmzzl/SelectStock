@@ -29,7 +29,14 @@ cat > dist/windows/config.example.json <<'EOF'
   "voice": false,
   "daily": true,
   "expanded": false,
-  "topmost": true
+  "topmost": true,
+  "mcp_servers": {
+    "browser": {
+      "command": "C:\\SelectStock\\browser-mcp\\browser-mcp.exe",
+      "deny_tools": ["browser_upload"],
+      "timeout_sec": 60
+    }
+  }
 }
 EOF
 ls -lh selectstock-assistant dist/windows/

@@ -29,6 +29,7 @@ type Brain struct {
 	Client *http.Client
 	mem    *Memory
 	rules  ruleDigest
+	mcp    *mcpManager                    // external stdio MCP tools (whitelisted)
 	advice func(*Snapshot, string) string // deterministic analysis tool (read-only)
 }
 
@@ -159,13 +160,17 @@ func (b *Brain) Reply(q string, s *Snapshot) (string, *ProposedAction) {
 	if !b.enabled() {
 		return "", nil
 	}
-	system := b.mem.systemPrompt(s, b.rules)
+	system := b.mem.systemPromptWith(s, b.rules, b.mcp.PromptSection())
 	first, err := b.chat(system, "用户说："+q)
 	if err != nil {
 		return "", nil
 	}
 	d, err := parseDecision(first)
-	if err != nil || !allowedTools[d.Tool] {
+	if err == nil && strings.HasPrefix(d.Tool, "mcp_") && !b.mcp.allowed(d.Tool) {
+		// Server may have finished starting after the prompt was built.
+		b.mcp.refresh()
+	}
+	if err != nil || (!allowedTools[d.Tool] && !b.mcp.allowed(d.Tool)) {
 		// If the model ignored JSON but gave a short plain answer, use it only
 		// when it doesn't look like a tool call.
 		if err != nil && !strings.Contains(first, `"tool"`) && len(first) > 0 && len(first) < 400 {
@@ -315,6 +320,13 @@ func (b *Brain) runTool(name string, args map[string]any, s *Snapshot, q string)
 			return b.advice(s, strArg(args, "code")), nil
 		}
 		return "分析数据暂时不可用", nil
+	}
+	if strings.HasPrefix(name, "mcp_") && b.mcp != nil {
+		out, err := b.mcp.Call(name, args)
+		if err != nil {
+			return "调用失败：" + err.Error(), nil
+		}
+		return out, nil
 	}
 	return "未知工具", nil
 }
