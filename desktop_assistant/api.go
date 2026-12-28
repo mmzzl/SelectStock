@@ -42,10 +42,13 @@ type Config struct {
 	// MCPServers lists external stdio MCP tools (e.g. browser-mcp). Absent
 	// key = auto-detect browser-mcp on this machine; {} = no external tools.
 	MCPServers map[string]MCPServerConfig `json:"mcp_servers,omitempty"`
-	X          int                        `json:"x"`
-	Y          int                        `json:"y"`
-	Expanded   bool   `json:"expanded"`
-	TopMost    bool   `json:"topmost"`
+	// EMMonitor configures background monitoring of real positions in the
+	// EastMoney desktop client (nil = defaults: enabled, 5/30 min, ±3%/5pp).
+	EMMonitor *EMMonitorConfig `json:"em_monitor,omitempty"`
+	X         int              `json:"x"`
+	Y         int              `json:"y"`
+	Expanded  bool             `json:"expanded"`
+	TopMost   bool             `json:"topmost"`
 }
 
 func (c Config) notificationsOn() bool {
@@ -144,6 +147,9 @@ func saveConfig(cfg Config) {
 			cfg.LLMAPIKey = disk.LLMAPIKey
 			if disk.MCPServers != nil {
 				cfg.MCPServers = disk.MCPServers
+			}
+			if disk.EMMonitor != nil {
+				cfg.EMMonitor = disk.EMMonitor
 			}
 		}
 	}
@@ -306,13 +312,13 @@ type PaperOrder struct {
 }
 
 type WatchItem struct {
-	Code         string  `json:"code"`
-	Name         string  `json:"name"`
-	Rank         int     `json:"rank"`
-	SignalClose  float64 `json:"signal_close"`
-	LimitPrice   float64 `json:"limit_price"`
-	BuyDip       float64 `json:"buy_dip"`
-	IsOrder      bool    `json:"is_order"`
+	Code        string  `json:"code"`
+	Name        string  `json:"name"`
+	Rank        int     `json:"rank"`
+	SignalClose float64 `json:"signal_close"`
+	LimitPrice  float64 `json:"limit_price"`
+	BuyDip      float64 `json:"buy_dip"`
+	IsOrder     bool    `json:"is_order"`
 }
 
 type PaperTarget struct {
@@ -329,29 +335,29 @@ type PaperTarget struct {
 }
 
 type LedgerRow struct {
-	Date        string  `json:"date"`
-	Code        string  `json:"code"`
-	Name        string  `json:"name"`
-	Action      string  `json:"action"`
-	Price       float64 `json:"price"`
-	Qty         int     `json:"qty"`
-	Realized    float64 `json:"realized"`
-	CashAfter   float64 `json:"cash_after"`
-	Voided      bool    `json:"voided"`
+	Date      string  `json:"date"`
+	Code      string  `json:"code"`
+	Name      string  `json:"name"`
+	Action    string  `json:"action"`
+	Price     float64 `json:"price"`
+	Qty       int     `json:"qty"`
+	Realized  float64 `json:"realized"`
+	CashAfter float64 `json:"cash_after"`
+	Voided    bool    `json:"voided"`
 }
 
 type LedgerResp struct {
-	Items           []LedgerRow `json:"items"`
-	Total           int         `json:"total"`
-	VoidedExcluded  int         `json:"voided_excluded"`
+	Items          []LedgerRow `json:"items"`
+	Total          int         `json:"total"`
+	VoidedExcluded int         `json:"voided_excluded"`
 }
 
 type MessageItem struct {
-	Title       string `json:"title"`
-	Content     string `json:"content"`
-	ReadStatus  bool   `json:"read_status"`
-	CreatedAt   string `json:"created_at"`
-	EventCode   string `json:"event_code"`
+	Title      string `json:"title"`
+	Content    string `json:"content"`
+	ReadStatus bool   `json:"read_status"`
+	CreatedAt  string `json:"created_at"`
+	EventCode  string `json:"event_code"`
 }
 
 type MessagesResp struct {

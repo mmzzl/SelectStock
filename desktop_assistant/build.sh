@@ -42,6 +42,13 @@ cat > dist/windows/config.example.json <<'EOF'
       "timeout_sec": 120,
       "max_result_runes": 2200
     }
+  },
+  "em_monitor": {
+    "enabled": true,
+    "interval_min": 5,
+    "off_hours_interval_min": 30,
+    "alert_pct": 3,
+    "pnl_step_pct": 5
   }
 }
 EOF

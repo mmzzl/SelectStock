@@ -13,17 +13,17 @@ import (
 const rulesPath = "/data/work/SelectStock/config/paper_book_rules.json"
 
 type ruleDigest struct {
-	Version  string  `json:"version"`
-	Revision string  `json:"revision"`
-	Status   string  `json:"status"`
+	Version  string `json:"version"`
+	Revision string `json:"revision"`
+	Status   string `json:"status"`
 	Account  struct {
-		Capital     float64 `json:"capital"`
+		Capital      float64 `json:"capital"`
 		MaxPositions int     `json:"max_positions"`
-		Note        string  `json:"note"`
+		Note         string  `json:"note"`
 	} `json:"account"`
 	Exit struct {
-		StopPct             float64 `json:"stop_pct"`
-		MaxHoldTradingDays  int     `json:"max_hold_trading_days"`
+		StopPct            float64 `json:"stop_pct"`
+		MaxHoldTradingDays int     `json:"max_hold_trading_days"`
 	} `json:"exit"`
 	Cost struct {
 		CommissionPct  float64 `json:"commission_pct"`
@@ -83,6 +83,7 @@ type Assistant struct {
 	brain      *Brain
 	client     *apiClient
 	mcp        *mcpManager
+	em         *emTracker
 	consoleURL string
 }
 
@@ -98,6 +99,23 @@ func newAssistant(cfg Config) *Assistant {
 	// window creation is never blocked by a slow server.
 	a.mcp = newMCPManager(cfg.MCPServers)
 	a.brain.mcp = a.mcp
+	a.em = newEMTracker(cfg, a.mcp)
+	a.brain.em = func(refresh bool) string {
+		if a.em == nil || !a.em.configured() {
+			return "未接入东方财富客户端工具（em MCP）"
+		}
+		if refresh {
+			if _, _, err := a.em.Refresh(); err != nil {
+				return "刷新东方财富持仓失败：" + err.Error()
+			}
+		}
+		b := a.em.Current()
+		if b.UpdatedAt.IsZero() {
+			return "还没有东方财富持仓数据"
+		}
+		return b.Summary() + "\n" + a.em.FormatMonitorStatus()
+	}
+	a.brain.emContext = a.emContext
 	if a.mcp.hasServers() {
 		go a.mcp.refresh()
 	}
@@ -132,6 +150,12 @@ func (a *Assistant) ReplyWithAction(q string, s *Snapshot) (string, *ProposedAct
 	// Explicit "open/screenshot this URL" requests go straight to browser-mcp
 	// so they work deterministically even when the LLM is slow or offline.
 	if ans, ok := a.tryBrowserCommand(q); ok {
+		a.mem.remember(q, ans)
+		return ans, nil
+	}
+	// "更新持仓" / "东方财富实盘持仓" / "持仓监控" go straight to the
+	// EastMoney tracker (deterministic, no LLM round trip).
+	if ans, ok := a.tryEMCommand(q); ok {
 		a.mem.remember(q, ans)
 		return ans, nil
 	}
@@ -174,7 +198,7 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 		return a.BuildAdvice(s, code)
 	}
 	if has("能做什么", "帮助", "help", "怎么用", "功能") {
-		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态；还可以调用浏览器工具（browser-mcp）帮你打开网页、截图、点击。试试「现在赚了多少」或者「打开 https://www.luro.uno 并截图」～"
+		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态 ⑧ 东方财富实盘持仓（说「更新持仓」就会去客户端读一次，并自动监控异动）；还可以调用浏览器工具（browser-mcp）帮你打开网页、截图、点击。试试「现在赚了多少」或者「更新一下持仓」～"
 	}
 	if has("时间", "几点", "日期", "今天几号") {
 		return "现在是 " + time.Now().Format("2006-01-02 15:04:05") + "，盘中我每 30 秒会刷一次数据哦。"

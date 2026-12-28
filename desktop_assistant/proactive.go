@@ -21,14 +21,14 @@ type ProactiveEvent struct {
 }
 
 type proactiveState struct {
-	initialized bool
-	wasOnline   bool
-	lastMsgKey  string
-	lastOrderKey string
+	initialized   bool
+	wasOnline     bool
+	lastMsgKey    string
+	lastOrderKey  string
 	lastLedgerKey string
-	prevRisk    int
-	prevPnLState string // "loss" | "breakeven" | "profit"
-	seen        map[string]time.Time
+	prevRisk      int
+	prevPnLState  string // "loss" | "breakeven" | "profit"
+	seen          map[string]time.Time
 }
 
 func newProactiveState() *proactiveState {
@@ -103,8 +103,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 		if p.emitOnce("api:offline", 10*time.Minute) {
 			add(ProactiveEvent{
 				Key: "api:offline", Level: "warn",
-				Title: "数据源断开了",
-				Body:  "暂时读不到 8010 账户数据，我会每 30 秒自动重试。",
+				Title:  "数据源断开了",
+				Body:   "暂时读不到 8010 账户数据，我会每 30 秒自动重试。",
 				Advice: "先确认 SelectStock 服务是否在运行；恢复后我会第一时间告诉你。",
 				Action: "console",
 			})
@@ -131,8 +131,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 		if p.emitOnce("msg:"+mk, 30*time.Minute) {
 			add(ProactiveEvent{
 				Key: "msg:" + mk, Level: "info",
-				Title: "新提醒：" + title,
-				Body:  m.Content,
+				Title:  "新提醒：" + title,
+				Body:   m.Content,
 				Advice: "可打开控制台查看完整提醒与处理记录。",
 				Action: "console",
 			})
@@ -146,8 +146,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 		if p.emitOnce("order:"+ok, 2*time.Hour) {
 			add(ProactiveEvent{
 				Key: "order:" + ok, Level: "info",
-				Title: "明日委托已生成",
-				Body:  fmt.Sprintf("%s 限价 %.2f 元，计划 %d 股（约 ¥%.0f）", cur.Order.Code, cur.Order.LimitPrice, cur.Order.Qty, cur.Order.Amount),
+				Title:  "明日委托已生成",
+				Body:   fmt.Sprintf("%s 限价 %.2f 元，计划 %d 股（约 ¥%.0f）", cur.Order.Code, cur.Order.LimitPrice, cur.Order.Qty, cur.Order.Amount),
 				Advice: "最终挂单价以 range_pricing 实时估值为准，明早开盘前留意确认。",
 				Action: "console",
 			})
@@ -168,8 +168,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 			}
 			add(ProactiveEvent{
 				Key: "ledger:" + lk, Level: "info",
-				Title: verb + "：" + r.Code,
-				Body:  fmt.Sprintf("%s %.2f 元 × %d 股", r.Date, r.Price, r.Qty),
+				Title:  verb + "：" + r.Code,
+				Body:   fmt.Sprintf("%s %.2f 元 × %d 股", r.Date, r.Price, r.Qty),
 				Advice: "账本已由主链路落账，小助理只做只读播报。",
 				Action: "console",
 			})
@@ -193,8 +193,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 				if p.emitOnce(key, 30*time.Minute) {
 					add(ProactiveEvent{
 						Key: key, Level: "urgent",
-						Title: fmt.Sprintf("%s 已触及止损线", h.Code),
-						Body:  fmt.Sprintf("现价 %.2f ≤ 止损价 %.2f，浮亏 %+.2f 元 (%+.2f%%)", price, stopPrice, amt, pct),
+						Title:  fmt.Sprintf("%s 已触及止损线", h.Code),
+						Body:   fmt.Sprintf("现价 %.2f ≤ 止损价 %.2f，浮亏 %+.2f 元 (%+.2f%%)", price, stopPrice, amt, pct),
 						Advice: "按现行口径止损先挂「触发现价×1.005」限价单，14:57 未触及按现价兜底，不跨日；请尽快到控制台确认。",
 						Action: "console",
 					})
@@ -204,8 +204,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 				if p.emitOnce(key, 30*time.Minute) {
 					add(ProactiveEvent{
 						Key: key, Level: "warn",
-						Title: fmt.Sprintf("%s 接近止损线", h.Code),
-						Body:  fmt.Sprintf("现价 %.2f，止损价 %.2f，仅差 %.2f 元", price, stopPrice, price-stopPrice),
+						Title:  fmt.Sprintf("%s 接近止损线", h.Code),
+						Body:   fmt.Sprintf("现价 %.2f，止损价 %.2f，仅差 %.2f 元", price, stopPrice, price-stopPrice),
 						Advice: "留意盘中波动，止损口径为 -5% 挂限价单、14:57 兜底。",
 						Action: "console",
 					})
@@ -219,8 +219,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 			if p.emitOnce(key, time.Hour) {
 				add(ProactiveEvent{
 					Key: key, Level: "info",
-					Title: fmt.Sprintf("%s 浮盈转正，已到保本区间", h.Code),
-					Body:  fmt.Sprintf("现价 %.2f，浮盈 %+.2f 元 (%+.2f%%)", price, amt, pct),
+					Title:  fmt.Sprintf("%s 浮盈转正，已到保本区间", h.Code),
+					Body:   fmt.Sprintf("现价 %.2f，浮盈 %+.2f 元 (%+.2f%%)", price, amt, pct),
 					Advice: "按现行口径，盘中达到保本价即可开始分批止盈，具体档位以盯盘目标价为准。",
 					Action: "console",
 				})
@@ -237,8 +237,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 					if p.emitOnce(key, 6*time.Hour) {
 						add(ProactiveEvent{
 							Key: key, Level: "warn",
-							Title: fmt.Sprintf("%s 临近持仓到期", h.Code),
-							Body:  fmt.Sprintf("买入日 %s，已过 %d 个自然日（上限 %d 个交易日）", h.BuyDate[:10], elapsed, maxDays),
+							Title:  fmt.Sprintf("%s 临近持仓到期", h.Code),
+							Body:   fmt.Sprintf("买入日 %s，已过 %d 个自然日（上限 %d 个交易日）", h.BuyDate[:10], elapsed, maxDays),
 							Advice: "最多持仓 10 个交易日，到期由盯盘兜底处理；可到控制台核对剩余天数。",
 							Action: "console",
 						})
@@ -254,8 +254,8 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 	if cur.News.Counts.Risk > p.prevRisk && p.emitOnce("news:risk:"+cur.News.Day, 3*time.Hour) {
 		add(ProactiveEvent{
 			Key: "news:risk:" + cur.News.Day, Level: "info",
-			Title: "消息面风险增加",
-			Body:  fmt.Sprintf("%s 风险条目 %d → %d", cur.News.Day, p.prevRisk, cur.News.Counts.Risk),
+			Title:  "消息面风险增加",
+			Body:   fmt.Sprintf("%s 风险条目 %d → %d", cur.News.Day, p.prevRisk, cur.News.Counts.Risk),
 			Advice: "可在控制台查看具体风险公告，结合持仓判断。",
 			Action: "console",
 		})
@@ -268,9 +268,9 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 // proactiveEngine connects detection with the three user-visible channels:
 // bubble, desktop notification, and the chat log in the expanded panel.
 type proactiveEngine struct {
-	state   *proactiveState
-	latest  *ProactiveEvent
-	avatar  []byte
+	state  *proactiveState
+	latest *ProactiveEvent
+	avatar []byte
 }
 
 func newProactiveEngine(avatar []byte) *proactiveEngine {
@@ -289,6 +289,15 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 		events = append(events, dailyScheduler{}.due(time.Now(), snap, a.assistant.rules, a.assistant.mem)...)
 	}
 	if len(events) == 0 {
+		return
+	}
+	e.emit(a, events)
+}
+
+// emit delivers proactive events to bubble, chat log, voice and desktop
+// notifications. It is safe to call from background monitor goroutines.
+func (e *proactiveEngine) emit(a *assistantApp, events []ProactiveEvent) {
+	if len(events) == 0 || a.win == nil {
 		return
 	}
 	a.win.Update(func() {

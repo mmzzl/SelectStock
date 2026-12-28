@@ -23,14 +23,16 @@ type ProposedAction struct {
 // Brain talks to an OpenAI-compatible local/remote LLM and executes only the
 // whitelisted, read-only tool protocol defined in Memory.systemPrompt.
 type Brain struct {
-	URL    string
-	Model  string
-	APIKey string
-	Client *http.Client
-	mem    *Memory
-	rules  ruleDigest
-	mcp    *mcpManager                    // external stdio MCP tools (whitelisted)
-	advice func(*Snapshot, string) string // deterministic analysis tool (read-only)
+	URL       string
+	Model     string
+	APIKey    string
+	Client    *http.Client
+	mem       *Memory
+	rules     ruleDigest
+	mcp       *mcpManager                    // external stdio MCP tools (whitelisted)
+	advice    func(*Snapshot, string) string // deterministic analysis tool (read-only)
+	em        func(refresh bool) string      // EastMoney real positions (cached / refresh)
+	emContext func() string                  // extra system-prompt section for EastMoney
 }
 
 func newBrain(mem *Memory, rules ruleDigest, cfg Config) *Brain {
@@ -138,19 +140,21 @@ func parseDecision(raw string) (brainDecision, error) {
 }
 
 var allowedTools = map[string]bool{
-	"":                 true,
-	"get_state":        true,
-	"get_order":        true,
-	"get_target":       true,
-	"get_ledger":       true,
-	"get_messages":     true,
-	"get_news":         true,
-	"get_metrics":      true,
-	"get_quote":        true,
-	"open_console":     true,
-	"set_reminder":     true,
-	"speak":            true,
-	"analyze_holding":  true,
+	"":                     true,
+	"get_state":            true,
+	"get_order":            true,
+	"get_target":           true,
+	"get_ledger":           true,
+	"get_messages":         true,
+	"get_news":             true,
+	"get_metrics":          true,
+	"get_quote":            true,
+	"open_console":         true,
+	"set_reminder":         true,
+	"speak":                true,
+	"analyze_holding":      true,
+	"get_em_positions":     true,
+	"refresh_em_positions": true,
 }
 
 // Reply runs up to two LLM turns: decide (optionally call a whitelisted tool),
@@ -160,7 +164,11 @@ func (b *Brain) Reply(q string, s *Snapshot) (string, *ProposedAction) {
 	if !b.enabled() {
 		return "", nil
 	}
-	system := b.mem.systemPromptWith(s, b.rules, b.mcp.PromptSection())
+	extra := b.mcp.PromptSection()
+	if b.emContext != nil {
+		extra += b.emContext()
+	}
+	system := b.mem.systemPromptWith(s, b.rules, extra)
 	first, err := b.chat(system, "用户说："+q)
 	if err != nil {
 		return "", nil
@@ -320,6 +328,11 @@ func (b *Brain) runTool(name string, args map[string]any, s *Snapshot, q string)
 			return b.advice(s, strArg(args, "code")), nil
 		}
 		return "分析数据暂时不可用", nil
+	case "get_em_positions", "refresh_em_positions":
+		if b.em != nil {
+			return b.em(name == "refresh_em_positions"), nil
+		}
+		return "东方财富持仓数据暂时不可用", nil
 	}
 	if strings.HasPrefix(name, "mcp_") && b.mcp != nil {
 		out, err := b.mcp.Call(name, args)

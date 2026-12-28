@@ -545,6 +545,17 @@ func (m *mcpManager) lookup(name string) (exposedMCPTool, bool) {
 
 // Call executes a whitelisted MCP tool and returns a text summary for the LLM.
 func (m *mcpManager) Call(name string, args map[string]any) (string, error) {
+	return m.callWithLimit(name, args, 0)
+}
+
+// CallFull is like Call but keeps a much longer result (12k runes). It is
+// meant for internal monitors that parse structured tool output rather than
+// feeding it to a small-context LLM.
+func (m *mcpManager) CallFull(name string, args map[string]any) (string, error) {
+	return m.callWithLimit(name, args, 12000)
+}
+
+func (m *mcpManager) callWithLimit(name string, args map[string]any, overrideLimit int) (string, error) {
 	if m == nil {
 		return "", errors.New("未配置 MCP 工具")
 	}
@@ -575,6 +586,9 @@ func (m *mcpManager) Call(name string, args map[string]any) (string, error) {
 		return "", err
 	}
 	limit := m.cfgs[t.Server].MaxResultRunes
+	if overrideLimit > 0 {
+		limit = overrideLimit
+	}
 	return m.formatResult(res, limit), nil
 }
 

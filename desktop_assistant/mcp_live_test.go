@@ -157,3 +157,84 @@ func TestLiveBrainPicksEastmoneyTool(t *testing.T) {
 		t.Fatalf("answer did not cite eastmoney positions: %s", ans)
 	}
 }
+
+// Live check of the EastMoney position tracker: real MCP + real VM OCR.
+// Manual only: go test -tags mcp_live -run TestLiveEMTrackerRefresh -v
+func TestLiveEMTrackerRefresh(t *testing.T) {
+	bin := "/data/work/eastmoney-mcp/eastmoney-mcp"
+	if _, err := os.Stat(bin); err != nil {
+		t.Skip("eastmoney-mcp binary not found")
+	}
+	if os.Getenv("XDG_CONFIG_HOME") != "" {
+		t.Skip("run without XDG_CONFIG_HOME override so the tracker uses the real config dir")
+	}
+	m := newMCPManager(map[string]MCPServerConfig{
+		"em": {
+			Command:        bin,
+			DenyTools:      []string{"em_place_order", "em_cancel_order"},
+			TimeoutSec:     120,
+			MaxResultRunes: 2200,
+		},
+	})
+	defer m.Close()
+	m.refresh()
+	if !m.allowed("mcp_em_positions") {
+		t.Fatalf("em tools not loaded: %v", m.ToolNames())
+	}
+	tr := newEMTracker(Config{}, m)
+	book, events, err := tr.Refresh()
+	if err != nil {
+		t.Fatalf("refresh: %v", err)
+	}
+	t.Logf("events=%d\n%s", len(events), book.Summary())
+	if book.UpdatedAt.IsZero() || len(book.Positions) == 0 {
+		t.Fatalf("empty book: %+v", book)
+	}
+	found := false
+	for _, p := range book.Positions {
+		if p.Code == "002187" || p.Code == "588780" {
+			found = true
+		}
+		if p.Qty <= 0 || p.Price <= 0 || p.Cost <= 0 {
+			t.Fatalf("bad position row: %+v", p)
+		}
+	}
+	if !found {
+		t.Fatalf("expected known positions, got %+v", book.Positions)
+	}
+}
+
+// Live end-to-end check: "更新一下持仓" in chat goes straight to the
+// EastMoney tracker and answers with real OCR numbers. Manual only.
+func TestLiveEMCommandUpdate(t *testing.T) {
+	bin := "/data/work/eastmoney-mcp/eastmoney-mcp"
+	if _, err := os.Stat(bin); err != nil {
+		t.Skip("eastmoney-mcp binary not found")
+	}
+	realXDG := os.Getenv("XDG_CONFIG_HOME")
+	if realXDG == "" {
+		home, _ := os.UserHomeDir()
+		realXDG = filepath.Join(home, ".config")
+	}
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	cfg := Config{MCPServers: map[string]MCPServerConfig{
+		// Child must keep reading the real eastmoney-mcp config (ssh/ocr).
+		"em": {Command: bin, Env: []string{"XDG_CONFIG_HOME=" + realXDG},
+			DenyTools: []string{"em_place_order", "em_cancel_order"}, TimeoutSec: 120, MaxResultRunes: 2200},
+	}}
+	a := newAssistant(cfg)
+	defer a.Close()
+	a.mcp.refresh()
+	s := sampleSnapshot()
+	ans, _ := a.ReplyWithAction("小助理更新一下持仓", &s)
+	t.Logf("answer:\n%s", ans)
+	for _, want := range []string{"东方财富实盘持仓", "002187", "588780", "监控"} {
+		if !strings.Contains(ans, want) {
+			t.Fatalf("answer missing %q: %s", want, ans)
+		}
+	}
+	// Cached follow-up must be instant and mention the monitor status.
+	if again, ok := a.tryEMCommand("东方财富持仓"); !ok || !strings.Contains(again, "002187") || !strings.Contains(again, "监控") {
+		t.Fatalf("cached query failed: ok=%v %s", ok, again)
+	}
+}

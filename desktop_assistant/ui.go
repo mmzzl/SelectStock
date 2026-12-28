@@ -43,10 +43,10 @@ type assistantApp struct {
 	mascot   ui.ImageSource
 	avatar   ui.ImageSource
 
-	bubble      string
-	bubbleUntil time.Time
-	proactive   *proactiveEngine
-	pendingAction *ProposedAction
+	bubble         string
+	bubbleUntil    time.Time
+	proactive      *proactiveEngine
+	pendingAction  *ProposedAction
 	voiceListening bool
 
 	input  string
@@ -157,6 +157,9 @@ func (a *assistantApp) start() {
 	})
 
 	go a.pollLoop()
+	// Background monitoring of real positions in the EastMoney desktop client
+	// (periodic OCR refresh + live quote alerts).
+	go a.emMonitorLoop()
 }
 
 func (a *assistantApp) pollLoop() {
@@ -315,6 +318,9 @@ func (a *assistantApp) menu(m *ui.Menu) {
 		a.cfg.Voice = &on
 		saveConfig(a.cfg)
 	}
+	if m.Item("更新东方财富持仓").Chosen() {
+		go a.emRefreshManual()
+	}
 	if m.Item("打开控制台").Chosen() {
 		a.proactive.openConsole(a)
 	}
@@ -405,10 +411,15 @@ func (a *assistantApp) viewExpanded(c *ui.Context) {
 				})
 			})
 
-			// Live overview (read-only)
+			// Live overview (read-only), paper book + real EastMoney positions.
 			ui.Column(c).Padding(4, 12, 6, 12).Children(func() {
 				for _, line := range a.snap.SummaryLines() {
 					ui.Text(c, line).FontSize(11).TextColor(inkLight).Padding(1, 0)
+				}
+				if a.assistant != nil && a.assistant.em != nil {
+					if line := a.assistant.em.OverviewLine(); line != "" {
+						ui.Text(c, line).FontSize(10).TextColor(inkMuted).Padding(1, 0)
+					}
 				}
 			})
 
