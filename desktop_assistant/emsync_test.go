@@ -5,9 +5,12 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
+	"time"
 )
 
 // fakeHoldingsAPI is a tiny in-memory stand-in for /api/v1/holdings.
@@ -194,5 +197,68 @@ func TestSyncToDBClearsAccountWhenOnlyCashLeft(t *testing.T) {
 	}
 	if res.Removed != 1 || len(api.rows) != 0 {
 		t.Fatalf("expected account cleared: res=%+v rows=%d", res, len(api.rows))
+	}
+}
+
+func TestWriteRealHoldingsFileMirrorsBook(t *testing.T) {
+	dir := t.TempDir()
+	p := filepath.Join(dir, "real_account_holdings.json")
+	if err := os.WriteFile(p, []byte(`{"account":"东方财富真实资金账户 · 龚雪松","holdings":[]}`), 0644); err != nil {
+		t.Fatal(err)
+	}
+	origPath, origName := realHoldingsPath, syncNameFn
+	realHoldingsPath = p
+	syncNameFn = func(code, fallback string) string {
+		if code == "588780" {
+			return "科创芯片设计ETF国联安"
+		}
+		return fallback
+	}
+	defer func() { realHoldingsPath, syncNameFn = origPath, origName }()
+
+	book := EMPositionBook{
+		UpdatedAt:   time.Date(2026, 12, 28, 22, 27, 37, 0, time.Local),
+		Cash:        70.35,
+		TotalAssets: 20639.85,
+		Positions: []EMPosition{
+			{Code: "588780", Name: "科创芯片设", Qty: 21700, Cost: 0.756, Price: 0.655, PnLPct: -13.36},
+			{Code: "002187", Name: "广百股份", Qty: 1400, Cost: 7.294, Price: 4.54, PnLPct: -37.757},
+		},
+	}
+	if err := writeRealHoldingsFile(book); err != nil {
+		t.Fatalf("writeRealHoldingsFile: %v", err)
+	}
+	raw, err := os.ReadFile(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var doc realHoldingsDoc
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("bad json: %v\n%s", err, raw)
+	}
+	if doc.Account != "东方财富真实资金账户 · 龚雪松" {
+		t.Fatalf("account label not preserved: %q", doc.Account)
+	}
+	if doc.CashAvailable != 70.35 || doc.CapturedAt != "2026-12-28T22:27:37" || len(doc.Holdings) != 2 {
+		t.Fatalf("unexpected doc header: %+v", doc)
+	}
+	h := doc.Holdings[0]
+	if h.Code != "588780" || h.Name != "科创芯片设计ETF国联安" || h.Qty != 21700 || h.CostBasis != 0.756 || h.ExitTargetPrice != 0.756 || h.ExitTargetRatio != 1.0 {
+		t.Fatalf("unexpected 588780 entry: %+v", h)
+	}
+	if !strings.Contains(h.Note, "21700 份") || !strings.Contains(h.Note, "0.756") {
+		t.Fatalf("unexpected note: %s", h.Note)
+	}
+	h2 := doc.Holdings[1]
+	if h2.Code != "002187" || h2.Name != "广百股份" || h2.Qty != 1400 || h2.CostBasis != 7.294 || !strings.Contains(h2.Note, "1400 股") {
+		t.Fatalf("unexpected 002187 entry: %+v", h2)
+	}
+	if !strings.Contains(doc.Note, "OCR 自动同步") {
+		t.Fatalf("note not updated: %s", doc.Note)
+	}
+	// Directory missing (remote client) must be a silent no-op.
+	realHoldingsPath = filepath.Join(dir, "missing", "real_account_holdings.json")
+	if err := writeRealHoldingsFile(book); err != nil {
+		t.Fatalf("missing dir should be a no-op, got %v", err)
 	}
 }
