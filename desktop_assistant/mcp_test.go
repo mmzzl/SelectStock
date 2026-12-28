@@ -51,6 +51,8 @@ func TestMCPHelperProcess(t *testing.T) {
 				{"name": "fake_fail", "description": "返回错误"},
 				{"name": "browser_navigate", "description": "打开网页"},
 				{"name": "browser_screenshot", "description": "截图"},
+				{"name": "em_status", "description": "查看东方财富客户端连接状态"},
+				{"name": "em_positions", "description": "读取东方财富客户端持仓"},
 			}}
 		case "tools/call":
 			var p struct {
@@ -77,6 +79,10 @@ func TestMCPHelperProcess(t *testing.T) {
 					_ = os.WriteFile(sp, []byte("PNGDATA"), 0644)
 				}
 				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "截图已保存"}}}
+			case "em_status":
+				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "SSH 目标：home@192.168.1.3:22 桌面代理在线"}}}
+			case "em_positions":
+				result = map[string]any{"content": []map[string]any{{"type": "text", "text": "总资产 20639.85 持仓 588780 002187"}}}
 			default:
 				result = map[string]any{"isError": true, "content": []map[string]any{{"type": "text", "text": "unknown tool"}}}
 			}
@@ -227,5 +233,52 @@ func TestBrowserCommandFastPath(t *testing.T) {
 	}
 	if _, ok := a.tryBrowserCommand("看看 https://example.com"); !ok {
 		t.Fatal("open url without 截图 should be handled")
+	}
+}
+
+// Eastmoney tools: prompt guidance, deny_tools gate and per-server result cap.
+func TestMCPEastmoneyServer(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	m := newMCPManager(map[string]MCPServerConfig{
+		"em": {
+			Command:        os.Args[0],
+			Args:           []string{"-test.run=^TestMCPHelperProcess$"},
+			Env:            []string{"GO_WANT_MCP_HELPER=1"},
+			DenyTools:      []string{"em_place_order", "em_cancel_order"},
+			TimeoutSec:     20,
+			MaxResultRunes: 16,
+		},
+	})
+	defer m.Close()
+	m.refresh()
+
+	if !m.allowed("mcp_em_status") || !m.allowed("mcp_em_positions") {
+		t.Fatalf("em tools not exposed: %v", m.ToolNames())
+	}
+	section := m.PromptSection()
+	if !strings.Contains(section, "东方财富桌面客户端工具") || !strings.Contains(section, "mcp_em_positions") {
+		t.Fatalf("missing eastmoney prompt guidance: %s", section)
+	}
+	out, err := m.Call("mcp_em_status", nil)
+	if err != nil {
+		t.Fatalf("em_status call: %v", err)
+	}
+	// default cap is 1500, this server caps at 16 runes + ellipsis marker
+	if !strings.HasSuffix(out, "…（已截断）") || len([]rune(out)) != 16+len([]rune("…（已截断）")) {
+		t.Fatalf("unexpected result cap: %q", out)
+	}
+
+	// Without an explicit max_result_runes the default 1500 applies.
+	cfg := fakeMCPConfig()
+	m2 := newMCPManager(cfg)
+	defer m2.Close()
+	m2.refresh()
+	long := strings.Repeat("字", 2000)
+	out2, err := m2.Call("mcp_fake_echo", map[string]any{"msg": long})
+	if err != nil {
+		t.Fatalf("echo call: %v", err)
+	}
+	if len([]rune(out2)) != 1500+len([]rune("…（已截断）")) {
+		t.Fatalf("default cap broken: %d runes", len([]rune(out2)))
 	}
 }

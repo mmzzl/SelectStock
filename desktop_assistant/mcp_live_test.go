@@ -75,3 +75,85 @@ func TestLiveBrainPicksBrowserTool(t *testing.T) {
 		t.Fatalf("model did not manage to use browser tool: %s", ans)
 	}
 }
+
+// Live check against the real eastmoney-mcp server and the Windows VM.
+// Manual only: go test -tags mcp_live -run TestLiveEastmoneyMCP -v
+func TestLiveEastmoneyMCP(t *testing.T) {
+	bin := "/data/work/eastmoney-mcp/eastmoney-mcp"
+	if _, err := os.Stat(bin); err != nil {
+		t.Skip("eastmoney-mcp binary not found")
+	}
+	// NOTE: do not override XDG_CONFIG_HOME here — eastmoney-mcp reads its
+	// own ~/.config/eastmoney-mcp/config.json (ssh target, points, ocr).
+	m := newMCPManager(map[string]MCPServerConfig{
+		"em": {
+			Command:        bin,
+			DenyTools:      []string{"em_place_order", "em_cancel_order"},
+			TimeoutSec:     120,
+			MaxResultRunes: 5000,
+		},
+	})
+	defer m.Close()
+	m.refresh()
+	t.Logf("exposed tools: %v", m.ToolNames())
+	if !m.allowed("mcp_em_status") || !m.allowed("mcp_em_positions") || !m.allowed("mcp_em_analyze") {
+		t.Fatalf("expected read-only em tools to be exposed: %v", m.ToolNames())
+	}
+	if m.allowed("mcp_em_place_order") || m.allowed("mcp_em_cancel_order") {
+		t.Fatalf("trading tools must be denied: %v", m.ToolNames())
+	}
+	if _, err := m.Call("mcp_em_place_order", map[string]any{"side": "buy", "code": "002187", "price": 4.5, "qty": 100}); err == nil {
+		t.Fatal("mcp_em_place_order must not be callable")
+	}
+	st, err := m.Call("mcp_em_status", nil)
+	if err != nil {
+		t.Fatalf("em_status failed: %v", err)
+	}
+	t.Logf("em_status: %s", st)
+	if !strings.Contains(st, "桌面代理") {
+		t.Fatalf("unexpected em_status output: %s", st)
+	}
+}
+
+// Live end-to-end check: the local LLM should pick mcp_em_positions on its own
+// and answer from the Python-OCR result. Manual only:
+//
+//	go test -tags mcp_live -run TestLiveBrainPicksEastmoneyTool -v
+func TestLiveBrainPicksEastmoneyTool(t *testing.T) {
+	xdg := os.Getenv("XDG_CONFIG_HOME")
+	if xdg == "" {
+		home, _ := os.UserHomeDir()
+		xdg = filepath.Join(home, ".config")
+	}
+	resp, err := (&http.Client{Timeout: 5 * time.Second}).Get("http://127.0.0.1:8190/v1/models")
+	if err != nil {
+		t.Skip("local llama-server not reachable")
+	}
+	resp.Body.Close()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	t.Setenv("SELECTSTOCK_VOICE", "0")
+	cfg := Config{LLMURL: "http://127.0.0.1:8190/v1/chat/completions", LLMModel: "qwen2.5-7b"}
+	cfg.MCPServers = map[string]MCPServerConfig{
+		"em": {
+			Command:        "/data/work/eastmoney-mcp/eastmoney-mcp",
+			DenyTools:      []string{"em_place_order", "em_cancel_order"},
+			TimeoutSec:     120,
+			MaxResultRunes: 5000,
+			// Child must keep reading the real eastmoney config, not the test temp dir.
+			Env: []string{"XDG_CONFIG_HOME=" + xdg},
+		},
+	}
+	a := newAssistant(cfg)
+	defer a.Close()
+	a.mcp.refresh()
+	if !a.mcp.allowed("mcp_em_positions") {
+		t.Fatalf("eastmoney tools not loaded: %v", a.mcp.ToolNames())
+	}
+	s := sampleSnapshot()
+	start := time.Now()
+	ans, _ := a.ReplyWithAction("看看东方财富客户端里现在持仓有哪些股票", &s)
+	t.Logf("elapsed=%s\nanswer: %s", time.Since(start).Round(time.Millisecond), ans)
+	if !strings.Contains(ans, "588780") && !strings.Contains(ans, "002187") && !strings.Contains(ans, "广百") && !strings.Contains(ans, "科创") {
+		t.Fatalf("answer did not cite eastmoney positions: %s", ans)
+	}
+}

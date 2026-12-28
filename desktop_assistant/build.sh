@@ -35,6 +35,12 @@ cat > dist/windows/config.example.json <<'EOF'
       "command": "C:\\SelectStock\\browser-mcp\\browser-mcp.exe",
       "deny_tools": ["browser_upload"],
       "timeout_sec": 60
+    },
+    "em": {
+      "command": "C:\\SelectStock\\eastmoney-mcp\\eastmoney-mcp.exe",
+      "deny_tools": ["em_place_order", "em_cancel_order"],
+      "timeout_sec": 120,
+      "max_result_runes": 2200
     }
   }
 }

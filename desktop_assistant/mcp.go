@@ -21,12 +21,13 @@ import (
 // stdio transport). Tools are only callable when explicitly exposed here;
 // trading mutations are never reachable through MCP.
 type MCPServerConfig struct {
-	Command    string   `json:"command"`
-	Args       []string `json:"args,omitempty"`
-	Env        []string `json:"env,omitempty"`
-	AllowTools []string `json:"allow_tools,omitempty"` // empty = every tool except deny_tools
-	DenyTools  []string `json:"deny_tools,omitempty"`
-	TimeoutSec int      `json:"timeout_sec,omitempty"`
+	Command        string   `json:"command"`
+	Args           []string `json:"args,omitempty"`
+	Env            []string `json:"env,omitempty"`
+	AllowTools     []string `json:"allow_tools,omitempty"` // empty = every tool except deny_tools
+	DenyTools      []string `json:"deny_tools,omitempty"`
+	TimeoutSec     int      `json:"timeout_sec,omitempty"`
+	MaxResultRunes int      `json:"max_result_runes,omitempty"` // cap tool output fed to the LLM (default 1500)
 }
 
 const mcpMaxResultRunes = 1500
@@ -462,15 +463,42 @@ func (m *mcpManager) PromptSection() string {
 	var b strings.Builder
 	if len(names) > 0 {
 		b.WriteString("\n\n【外部 MCP 工具（本机受控白名单，仅在用户明确需要时调用）】")
+		hasBrowser, hasEM := false, false
 		for _, n := range names {
 			t := m.exposed[n]
 			fmt.Fprintf(&b, "\n- %s：%s", n, t.Description)
+			if strings.HasPrefix(n, "mcp_browser_") {
+				hasBrowser = true
+			}
+			if strings.HasPrefix(n, "mcp_em_") {
+				hasEM = true
+			}
+		}
+		if hasBrowser {
+			b.WriteString(`
+
+浏览器类工具说明：browser_navigate 打开网址；browser_screenshot 截图（可传 save_path 保存文件）；browser_click 按 CSS 选择器点击；会话会自动建立，直接调用即可。`)
+		}
+		if hasEM {
+			b.WriteString(`
+
+东方财富桌面客户端工具（mcp_em_*）说明：通过 SSH 操作 Windows 虚拟机里的东方财富证券交易客户端，只能查看（状态、窗口、截图、图片 OCR、读取持仓、启动客户端），不能下单或撤单。
+- 用户问东方财富客户端/交易软件里的持仓、盘面、界面内容 → 调 mcp_em_positions（读取持仓，返回带坐标的 OCR 文字和截图）或 mcp_em_analyze（对当前界面做 Python OCR 识别）；用户明确要"截个图"才调 mcp_em_screenshot。
+- mcp_em_status 看连接与窗口状态；mcp_em_windows 列窗口；mcp_em_launch 启动客户端；若提示未连接或代理离线，先调 mcp_em_connect 再重试。
+- 回复必须依据工具返回的文字和数字，取不到或看不清就如实说，不要编造持仓、价格或盈亏数字。`)
 		}
 		b.WriteString(`
-浏览器类工具说明：browser_navigate 打开网址；browser_screenshot 截图（可传 save_path 保存文件）；browser_click 按 CSS 选择器点击；会话会自动建立，直接调用即可。
-MCP 工具同样一次只调用一个：{"tool":"mcp_xxx","args":{...},"reply":"..."}，调用后必须依据返回结果回答，取不到就说取不到，不要编造页面内容。
+MCP 工具同样一次只调用一个：{"tool":"mcp_xxx","args":{...},"reply":"..."}，调用后必须依据返回结果回答，取不到就说取不到，不要编造页面内容。`)
+		if hasBrowser {
+			b.WriteString(`
 示例：用户说「用浏览器打开 example.com 看看标题」→ 你输出 {"tool":"mcp_browser_navigate","args":{"url":"https://example.com"},"reply":"我用浏览器打开看看～"}，拿到结果后再回答页面标题。
 示例：用户说「帮我给这个页面截个图」→ 你输出 {"tool":"mcp_browser_screenshot","args":{},"reply":"好，我截个图～"}。`)
+		}
+		if hasEM {
+			b.WriteString(`
+示例：用户说「看看东方财富客户端里的持仓」→ 你输出 {"tool":"mcp_em_positions","args":{},"reply":"我去东方财富客户端看一下持仓～"}，拿到 OCR 结果后按持仓列表回答。
+示例：用户说「东方财富界面现在显示什么」→ 你输出 {"tool":"mcp_em_analyze","args":{},"reply":"我截图识别一下～"}，再依据 OCR 文字回答。`)
+		}
 	}
 	m.toolMu.RUnlock()
 	if len(names) == 0 {
@@ -546,7 +574,8 @@ func (m *mcpManager) Call(name string, args map[string]any) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return m.formatResult(res), nil
+	limit := m.cfgs[t.Server].MaxResultRunes
+	return m.formatResult(res, limit), nil
 }
 
 // browserNeedsSession reports whether the failure is just "no browser session
@@ -603,10 +632,13 @@ type mcpCallResult struct {
 // formatResult turns an MCP tools/call result into a compact text block.
 // Inline base64 images are persisted under <config>/shots and replaced by
 // their path so they never flood the LLM context.
-func (m *mcpManager) formatResult(raw json.RawMessage) string {
+func (m *mcpManager) formatResult(raw json.RawMessage, limit int) string {
+	if limit <= 0 {
+		limit = mcpMaxResultRunes
+	}
 	var r mcpCallResult
 	if err := json.Unmarshal(raw, &r); err != nil {
-		return truncateRunes(string(raw), mcpMaxResultRunes)
+		return truncateRunes(string(raw), limit)
 	}
 	var parts []string
 	for _, c := range r.Content {
@@ -633,7 +665,7 @@ func (m *mcpManager) formatResult(raw json.RawMessage) string {
 	if strings.TrimSpace(out) == "" {
 		out = "工具已执行，无返回内容"
 	}
-	return truncateRunes(out, mcpMaxResultRunes)
+	return truncateRunes(out, limit)
 }
 
 func shotsDir() string {
