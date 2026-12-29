@@ -162,6 +162,17 @@ func (a *assistantApp) start() {
 	go a.emMonitorLoop()
 }
 
+// statusBubble is the default collapsed-bubble text: real account first, paper
+// book only when no real snapshot exists.
+func (a *assistantApp) statusBubble() string {
+	if a.assistant != nil {
+		if line := a.assistant.realBubbleLine(); line != "" {
+			return line
+		}
+	}
+	return "纸面 " + a.snap.Bubble()
+}
+
 func (a *assistantApp) pollLoop() {
 	ticker := time.NewTicker(30 * time.Second)
 	defer ticker.Stop()
@@ -347,8 +358,9 @@ func (a *assistantApp) viewCollapsed(c *ui.Context) {
 			Background(ui.RGBA(0, 0, 0, 0)).AlignItems(ui.Center)
 		col.ContextMenu(a.menu)
 		col.Children(func() {
-			// Speech bubble with the key live status / recent alert.
-			bubbleText := a.snap.Bubble()
+			// Speech bubble with the key live status / recent alert. Real
+			// account first; paper book only as fallback or labelled 纸面.
+			bubbleText := a.statusBubble()
 			if time.Now().Before(a.bubbleUntil) && a.bubble != "" {
 				bubbleText = a.bubble
 			}
@@ -411,15 +423,22 @@ func (a *assistantApp) viewExpanded(c *ui.Context) {
 				})
 			})
 
-			// Live overview (read-only), paper book + real EastMoney positions.
+			// Live overview (read-only): real EastMoney positions first, then
+			// the paper-book shadow account as a labelled one-line reference.
 			ui.Column(c).Padding(4, 12, 6, 12).Children(func() {
-				for _, line := range a.snap.SummaryLines() {
-					ui.Text(c, line).FontSize(11).TextColor(inkLight).Padding(1, 0)
-				}
-				if a.assistant != nil && a.assistant.em != nil {
-					if line := a.assistant.em.OverviewLine(); line != "" {
-						ui.Text(c, line).FontSize(10).TextColor(inkMuted).Padding(1, 0)
+				realShown := false
+				if a.assistant != nil {
+					for _, line := range a.assistant.realOverviewLines() {
+						realShown = true
+						ui.Text(c, line).FontSize(11).TextColor(inkLight).Padding(1, 0)
 					}
+				}
+				if !realShown {
+					for _, line := range a.snap.SummaryLines() {
+						ui.Text(c, line).FontSize(11).TextColor(inkLight).Padding(1, 0)
+					}
+				} else if line := a.assistant.paperLine(&a.snap); line != "" {
+					ui.Text(c, line).FontSize(10).TextColor(inkMuted).Padding(1, 0)
 				}
 			})
 

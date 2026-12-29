@@ -445,9 +445,24 @@ func (b EMPositionBook) Summary() string {
 // ---------------------------------------------------------------------------
 
 type emAlertBuckets struct {
-	Day  string
-	Move map[string]int
-	PnL  map[string]int
+	Day      string
+	Move     map[string]int
+	PnL      map[string]int
+	Approach map[string]int // breakeven proximity bucket per code (0 far .. 3 at/above cost)
+}
+
+// breakevenBucket classifies how close a position is to its cost (breakeven).
+func breakevenBucket(pnlPct float64) int {
+	switch {
+	case pnlPct >= 0:
+		return 3
+	case pnlPct >= -2:
+		return 2
+	case pnlPct >= -6:
+		return 1
+	default:
+		return 0
+	}
 }
 
 // emQuoteAlerts produces deduplicated alerts when a position's intraday move
@@ -461,12 +476,16 @@ func emQuoteAlerts(book EMPositionBook, quotes map[string]Quote, now time.Time, 
 		st.Day = day
 		st.Move = map[string]int{}
 		st.PnL = map[string]int{}
+		st.Approach = map[string]int{}
 	}
 	if st.Move == nil {
 		st.Move = map[string]int{}
 	}
 	if st.PnL == nil {
 		st.PnL = map[string]int{}
+	}
+	if st.Approach == nil {
+		st.Approach = map[string]int{}
 	}
 	var out []ProactiveEvent
 	for _, p := range book.Positions {
@@ -532,6 +551,34 @@ func emQuoteAlerts(book EMPositionBook, quotes map[string]Quote, now time.Time, 
 						Body:   fmt.Sprintf("现价 %.3f，成本 %.3f，浮动盈亏 %+.2f 元", q.Price, p.Cost, (q.Price-p.Cost)*float64(p.Qty)),
 						Advice: "按成本价估算的浮动盈亏变化；如需操作请自行到客户端确认。",
 					})
+				}
+			}
+			// Breakeven proximity: the real-account plan is to reduce losses near
+			// cost (回本价卖出，不割肉), so watch the approach and the touch.
+			bucket := breakevenBucket(pnlPct)
+			if prev, seen := st.Approach[p.Code]; !seen {
+				st.Approach[p.Code] = bucket
+			} else if bucket != prev {
+				st.Approach[p.Code] = bucket
+				switch bucket {
+				case 2:
+					key := fmt.Sprintf("em:nearbe:%s:%s", p.Code, day)
+					if allow(key, 6*time.Hour) {
+						out = append(out, ProactiveEvent{
+							Key: key, Level: "info", Title: fmt.Sprintf("%s 接近回本价", name),
+							Body:   fmt.Sprintf("现价 %.3f，成本/回本价 %.3f，还差 %+.2f%%；浮动盈亏 %+.2f 元", q.Price, p.Cost, (p.Cost/q.Price-1)*100, (q.Price-p.Cost)*float64(p.Qty)),
+							Advice: "实盘口径是回到成本价附近减亏了结、不割肉；留意是否接近你的回本卖出价。",
+						})
+					}
+				case 3:
+					key := fmt.Sprintf("em:breakeven:%s:%s", p.Code, day)
+					if allow(key, 6*time.Hour) {
+						out = append(out, ProactiveEvent{
+							Key: key, Level: "info", Title: fmt.Sprintf("%s 已回到成本价上方", name),
+							Body:   fmt.Sprintf("现价 %.3f，成本 %.3f，浮动盈亏 %+.2f 元 (%+.2f%%)", q.Price, p.Cost, (q.Price-p.Cost)*float64(p.Qty), pnlPct),
+							Advice: "已回到回本价上方，可按实盘回本纪律考虑减亏了结（不割肉）；只做提醒，不代下单。",
+						})
+					}
 				}
 			}
 		}
@@ -618,6 +665,7 @@ type emTracker struct {
 
 	lastAttempt time.Time
 	lastErr     string
+	lastErrLog  time.Time
 	failing     bool
 	refreshing  bool
 
@@ -845,6 +893,18 @@ func (t *emTracker) CheckQuotes(now time.Time, trading bool) []ProactiveEvent {
 	return emQuoteAlerts(cur, qs, now, &t.buckets, t.cfg.alertPct(), t.cfg.pnlStepPct(), t.allow)
 }
 
+// noteRefreshErr logs a refresh failure at most once per 15 minutes so a closed
+// EastMoney window does not flood the journal every poll tick.
+func (t *emTracker) noteRefreshErr(err error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if time.Since(t.lastErrLog) < 15*time.Minute {
+		return
+	}
+	t.lastErrLog = time.Now()
+	log.Printf("em monitor refresh failed: %v", err)
+}
+
 // dueForRefresh decides whether the periodic positions refresh should run.
 func (t *emTracker) dueForRefresh(now time.Time, first bool) bool {
 	if t == nil {
@@ -906,7 +966,7 @@ func (t *emTracker) FormatMonitorStatus() string {
 	if !cfg.enabled() {
 		state = "已关闭（em_monitor.enabled=false）"
 	}
-	return fmt.Sprintf("东方财富实盘持仓监控：%s｜交易时段每 %d 分钟自动刷新、盘后每 %d 分钟｜提醒条件：日内涨跌 ±%.0f%%、浮动盈亏每变动 %.0f 个百分点、持仓数量变化",
+	return fmt.Sprintf("东方财富实盘持仓监控：%s｜交易时段每 %d 分钟自动刷新、盘后每 %d 分钟｜提醒条件：日内涨跌 ±%.0f%%、浮动盈亏每变动 %.0f 个百分点、接近/回到回本价、持仓数量变化",
 		state, cfg.intervalMin(), cfg.offHoursIntervalMin(), cfg.alertPct(), cfg.pnlStepPct())
 }
 
@@ -933,27 +993,36 @@ func (a *Assistant) emRefreshReply() string {
 	return reply
 }
 
-// tryEMCommand handles explicit EastMoney position queries and refresh
-// requests deterministically (without waiting for the LLM).
+// tryEMCommand handles real-account (EastMoney) position queries. The real
+// brokerage account is the assistant's default account: plain questions like
+// 「现在持仓怎么样」或「我赚了多少」 go here, while 纸面/影子 questions fall
+// through to the SelectStock paper book.
 func (a *Assistant) tryEMCommand(q string) (string, bool) {
 	if a.em == nil || !a.em.configured() {
 		return "", false
 	}
-	lower := strings.ToLower(q)
-	refreshWords := queryHas(lower, "更新", "刷新", "同步", "拉取", "重新读", "重读", "刷新一下", "更新一下")
-	monitorWords := queryHas(lower, "监控", "盯盘", "盯住", "看着")
-	emWords := mentionsEM(q)
-	holdingWords := queryHas(lower, "持仓", "账户", "仓位", "总资产", "股票", "实盘")
-
-	if !emWords && !(refreshWords && queryHas(lower, "持仓")) && !(monitorWords && queryHas(lower, "持仓")) {
+	if mentionsPaper(q) {
 		return "", false
 	}
+	lower := strings.ToLower(q)
+	// Paper-strategy topics (rules, orders, fills, watchlist) stay on the paper book.
+	if queryHas(lower, "规则", "口径", "止损", "止盈", "委托", "低吸", "观察池", "盯价", "流水", "成交", "消息", "新闻", "大盘", "买什么") {
+		return "", false
+	}
+	refreshWords := queryHas(lower, "更新", "刷新", "同步", "拉取", "重新读", "重读")
+	monitorWords := queryHas(lower, "监控", "盯盘", "盯住", "看着")
+	emWords := mentionsEM(q)
+	holdingWords := queryHas(lower, "持仓", "账户", "仓位", "总资产", "实盘", "赚了", "亏了", "浮盈", "浮亏", "收益", "权益", "多少钱", "现金", "股票", "资产", "怎么样")
+
 	// Monitor-status questions ("持仓监控" / "看看实盘监控").
-	if monitorWords && !refreshWords {
+	if monitorWords && !refreshWords && (holdingWords || emWords || queryHas(lower, "状态", "在盯")) {
 		return a.emMonitorStatusReply(), true
 	}
+	if !emWords && !holdingWords && !refreshWords {
+		return "", false
+	}
 	book := a.em.Current()
-	// Refresh on explicit request, or when cache is empty/stale.
+	// Refresh on explicit request, or when an EastMoney-worded query is stale.
 	stale := book.UpdatedAt.IsZero() || time.Since(book.UpdatedAt) > 30*time.Minute
 	if refreshWords || (emWords && holdingWords && stale) {
 		reply := a.emRefreshReply()
@@ -962,11 +1031,14 @@ func (a *Assistant) tryEMCommand(q string) (string, bool) {
 		}
 		return reply, true
 	}
-	// Cached answer for "东方财富持仓/实盘账户" style questions.
 	if book.UpdatedAt.IsZero() {
 		return "还没有实盘持仓缓存，我已经去东方财富客户端读一次了…", true
 	}
-	return book.Summary() + "\n" + a.em.FormatMonitorStatus(), true
+	summary := book.Summary()
+	if time.Since(book.UpdatedAt) > 30*time.Minute {
+		summary += "\n（持仓数量来自最近一次客户端 OCR；价格已用实时行情覆盖。客户端窗口打不开时只更新价格，不会改数量）"
+	}
+	return summary + "\n" + a.em.FormatMonitorStatus(), true
 }
 
 func (a *Assistant) emMonitorStatusReply() string {
@@ -994,14 +1066,14 @@ func (a *Assistant) emContext() string {
 		return ""
 	}
 	var sb strings.Builder
-	sb.WriteString("\n\n【东方财富实盘持仓（客户端 OCR 只读缓存，与 SelectStock 纸面账本无关）】\n")
+	sb.WriteString("\n\n【东方财富实盘持仓（用户真实账户 · 主账户 · 客户端 OCR 只读缓存 + 实时行情）】\n")
 	if b := a.em.Current(); b.UpdatedAt.IsZero() {
 		sb.WriteString("暂无缓存数据，可用 refresh_em_positions 读取。\n")
 	} else {
 		sb.WriteString(b.Summary())
 		sb.WriteString("\n")
 	}
-	sb.WriteString("可用工具 get_em_positions（读缓存）/ refresh_em_positions（重新读取客户端持仓页，约 12 秒）。用户问实盘、东方财富、券商账户、更新持仓时使用；不要编造数字，也不要与纸面账本混在一起。\n")
+	sb.WriteString("用户问「持仓 / 账户 / 仓位 / 赚了多少 / 浮盈」时默认指这个实盘账户，请优先使用本段数据或 get_em_positions / refresh_em_positions；只有用户明确说「纸面 / 模拟 / 影子」时才引用纸面策略账本。实盘口径：回到成本价（含费保本）附近减亏了结、不割肉，不套用纸面 -5% 止损。不要编造数字，不要与纸面账本混在一起。\n")
 	return sb.String()
 }
 
@@ -1052,7 +1124,7 @@ func (a *assistantApp) emMonitorTick(now time.Time, first bool) {
 		if _, rev, err := t.Refresh(); err == nil {
 			events = append(events, rev...)
 		} else {
-			log.Printf("em monitor refresh failed: %v", err)
+			t.noteRefreshErr(err)
 		}
 	}
 	t.ensureDBSynced(now)

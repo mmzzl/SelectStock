@@ -187,7 +187,7 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 
 	// 1. Greeting / capability
 	if has("你好", "hi", "hello", "在吗", "早", "晚上好") {
-		return "在的在的～我是 SelectStock 的小助理，持仓、盈亏、明日委托、盯价、消息、规则、系统状态都可以问我，也可以让我「打开某个网址」「截个图」用浏览器帮你看看，直接说就行。"
+		return "在的在的～我是 SelectStock 的小助理。你的东方财富实盘持仓和盈亏我会一直盯着（异动、接近/回到回本价都会提醒）；SelectStock 纸面策略账本也会同步播报，但会标成「纸面策略」。想问什么直接说就行。"
 	}
 
 	// 1.5 Professional analysis (technical + rule constraints + risk/reward).
@@ -199,20 +199,31 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 		return a.BuildAdvice(s, code)
 	}
 	if has("能做什么", "帮助", "help", "怎么用", "功能") {
-		return "我可以帮你查：① 持仓与实时浮盈 ② 明日委托和低吸价 ③ 盯价目标/观察池 ④ 最近成交流水 ⑤ 站内信与消息面 ⑥ 纸面交易规则 ⑦ 8010 服务状态 ⑧ 东方财富实盘持仓（说「更新持仓」就会去客户端读一次，并自动监控异动）；还可以调用浏览器工具（browser-mcp）帮你打开网页、截图、点击。试试「现在赚了多少」或者「更新一下持仓」～"
+		return "我可以帮你查：① 东方财富实盘持仓与实时浮盈（默认，说「更新持仓」会去客户端重新读一次持仓页）② 实盘异动/回本价提醒 ③ 专业分析（技术面+回本价距离）④ 纸面策略账本（要明确说「纸面」才看）⑤ 明日委托和低吸价 ⑥ 消息面与站内信 ⑦ 规则与系统状态 ⑧ 打开网页/截图；试试「现在赚了多少」或者「更新一下持仓」～"
 	}
 	if has("时间", "几点", "日期", "今天几号") {
 		return "现在是 " + time.Now().Format("2006-01-02 15:04:05") + "，盘中我每 30 秒会刷一次数据哦。"
 	}
 
-	// 2. Account / PnL / position
+	// 2. Account / PnL / position: the real brokerage account is primary; the
+	// paper book only answers when 纸面/影子 is mentioned or no real data exists.
 	if has("持仓", "买了什么", "手里", "账户", "权益", "总资产", "多少钱", "现金", "仓位") ||
 		(has("赚", "亏", "盈", "浮盈", "收益", "赔") && !has("规则", "怎么")) {
+		if !mentionsPaper(q) {
+			if _, ok := a.realBook(); ok {
+				lines := a.realOverviewLines()
+				reply := strings.Join(lines[:min(len(lines), 8)], "\n")
+				if pl := a.paperLine(s); pl != "" {
+					reply += "\n" + pl + "（仅策略跟踪，不是你的真实持仓）"
+				}
+				return reply
+			}
+		}
 		if !s.APIOnline {
 			return "8010 接口暂时连不上，我现在拿不到账本数据…等它恢复我再告诉你。"
 		}
 		lines := s.SummaryLines()
-		return "看了一眼账本～\n" + strings.Join(lines[:min(len(lines), 3)], "\n")
+		return "看了一眼纸面策略账本～\n" + strings.Join(lines[:min(len(lines), 3)], "\n")
 	}
 
 	// 3. Tomorrow's order / buy plan
@@ -312,9 +323,17 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 		return "8010 API 在线，数据每 30 秒刷新一次。系统指标：" + string(m)
 	}
 
-	// 10. Specific 6-digit code
+	// 10. Specific 6-digit code (real holdings first)
 	if m := codePattern.FindStringSubmatch(q); len(m) > 1 {
 		code := m[1]
+		if book, ok := a.realBook(); ok {
+			for _, p := range book.Positions {
+				if p.Code == code {
+					return fmt.Sprintf("%s %s 实盘 %d 股，成本 %.3f，现价 %.3f，浮动 %+.2f 元 (%+.2f%%)。",
+						p.Code, p.Name, p.Qty, p.Cost, p.Price, p.PnL, p.PnLPct)
+				}
+			}
+		}
 		if s.HasQuote && s.Quote.Code == code {
 			return fmt.Sprintf("%s 现价 %.2f，涨跌幅 %+.2f%%，今日 %.2f~%.2f。",
 				code, s.Quote.Price, s.Quote.ChangePct, s.Quote.Low, s.Quote.High)

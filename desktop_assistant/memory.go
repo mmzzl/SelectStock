@@ -283,8 +283,9 @@ func (m *Memory) systemPromptWith(s *Snapshot, rules ruleDigest, extraTools stri
 	fmt.Fprintf(&b, "version %s / revision %s；本金 ¥%.0f；单票串行最多同时持 %d 只（清仓当日可接续买 1 只）；止损 %.0f%%（先挂触发现价×1.005限价单，14:57 兜底）；盘中到保本价可分批止盈；最多持仓 %d 个交易日；A 股 T+1。",
 		rules.Version, rules.Revision, rules.Account.Capital, rules.Account.MaxPositions,
 		rules.Exit.StopPct*100, rules.Exit.MaxHoldTradingDays)
-	b.WriteString("\n\n【实时快照（只可读，勿编造）】\n")
+	b.WriteString("\n\n【纸面策略账本实时快照（SelectStock 模拟盘 ¥25000 影子账号，不是用户的真实券商持仓；仅作策略参考，只可读，勿编造）】\n")
 	b.WriteString(strings.Join(s.SummaryLines(), "\n"))
+	b.WriteString("\n注意：用户问「我的持仓 / 账户 / 赚了多少 / 浮盈」默认指东方财富实盘，请看上方【东方财富实盘持仓】段或用 get_em_positions；只有用户明确说「纸面 / 模拟 / 影子」时才引用本段纸面数据。")
 	if s.HasQuote {
 		fmt.Fprintf(&b, "\n行情时间 %s，最高 %.2f，最低 %.2f，涨跌 %+.2f%%", s.Quote.Time, s.Quote.High, s.Quote.Low, s.Quote.ChangePct)
 	}
@@ -304,7 +305,8 @@ func (m *Memory) systemPromptWith(s *Snapshot, rules ruleDigest, extraTools stri
 	}
 	b.WriteString(`
 【可用工具（白名单，均为只读或本地 UI 动作；严禁任何下单、改账本、转账类操作）】
-- get_state / get_order / get_target / get_ledger / get_messages / get_news / get_metrics / get_quote：需要更细数据时调用
+- get_state / get_order / get_target / get_ledger / get_messages / get_news / get_metrics / get_quote：纸面策略账本与行情明细（get_state 返回的是纸面账本，不是实盘）
+- get_em_positions：读取东方财富实盘持仓缓存（用户的高频问题「持仓/账户/赚了多少」用它，不要用 get_state 代替）
 - analyze_holding：用户问专业建议/分析/诊断/怎么看/该不该/走势时调用，参数 {"code":"可选6位代码"}，返回技术面+规则约束+风险收益的分析结果；必须基于它回答，不要自己编造均线或支撑压力数字
 - open_console：用户明确想打开控制台时调用（仅提议，界面会请用户确认）
 - set_reminder：用户要求定时/稍后提醒时调用，参数 {"text":"...","due_at":"RFC3339时间"}

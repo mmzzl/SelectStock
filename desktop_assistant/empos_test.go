@@ -316,8 +316,14 @@ func TestEMCommandRouting(t *testing.T) {
 	if ans, ok := a.tryEMCommand("持仓监控状态"); !ok || !strings.Contains(ans, "东方财富实盘持仓监控") || !strings.Contains(ans, "每 5 分钟") {
 		t.Fatalf("monitor query failed: ok=%v ans=%s", ok, ans)
 	}
-	// Paper-book queries must not be hijacked.
-	for _, q := range []string{"现在持仓怎么样", "我赚了多少", "明天买什么"} {
+	// Plain account questions now default to the real brokerage account.
+	for _, q := range []string{"现在持仓怎么样", "我赚了多少", "账户还有多少钱"} {
+		if ans, ok := a.tryEMCommand(q); !ok || !strings.Contains(ans, "002187") {
+			t.Fatalf("query %q should route to real account: ok=%v ans=%s", q, ok, ans)
+		}
+	}
+	// Paper-book questions and strategy topics must not be hijacked.
+	for _, q := range []string{"纸面策略持仓怎么样", "影子账号赚了多少", "明天买什么", "止损规则是什么", "最近成交"} {
 		if ans, ok := a.tryEMCommand(q); ok {
 			t.Fatalf("query %q should not route to EM: %s", q, ans)
 		}

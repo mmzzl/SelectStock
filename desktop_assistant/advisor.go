@@ -209,12 +209,43 @@ func isAdviceQuery(q string) bool {
 // facts, technical stats from daily bars, rule constraints and risk/reward.
 // It never fabricates data and never issues order instructions.
 func (a *Assistant) BuildAdvice(s *Snapshot, wantCode string) string {
-	if s == nil || !s.APIOnline {
-		return "8010 现在连不上，实时账户和行情都读不到，我先不瞎猜；恢复后马上给你做分析～"
+	if s == nil {
+		return "我这边暂时没有快照数据，先不瞎猜～"
 	}
+	realBook, hasReal := a.realBook()
 	h := s.State.Holding
 	code := strings.TrimSpace(wantCode)
-	if code == "" && h.Qty > 0 {
+
+	var (
+		isHolding bool
+		realHold  bool
+		hName     string
+		hQty      int
+		hCost     float64
+		hBuyDate  string
+	)
+	// Real brokerage holdings are the default target of analysis.
+	if hasReal && len(realBook.Positions) > 0 {
+		if code == "" {
+			best := realBook.Positions[0]
+			for _, p := range realBook.Positions[1:] {
+				if p.MarketValue > best.MarketValue {
+					best = p
+				}
+			}
+			code = best.Code
+			realHold, isHolding = true, true
+			hName, hQty, hCost = best.Name, best.Qty, best.Cost
+		} else {
+			for _, p := range realBook.Positions {
+				if p.Code == code {
+					realHold, isHolding = true, true
+					hName, hQty, hCost = p.Name, p.Qty, p.Cost
+					break
+				}
+			}
+		}
+	} else if code == "" && h.Qty > 0 {
 		code = h.Code
 	}
 	if code == "" {
@@ -225,33 +256,49 @@ func (a *Assistant) BuildAdvice(s *Snapshot, wantCode string) string {
 		}
 	}
 	if code == "" {
-		return "现在空仓、也没有委托或盯价目标，暂时没有标的可分析。"
+		return "现在实盘空仓、也没有委托或盯价目标，暂时没有标的可分析。"
 	}
-	isHolding := h.Qty > 0 && code == h.Code
+	if !hasReal && h.Qty > 0 && code == h.Code {
+		isHolding = true
+		hName, hQty, hCost, hBuyDate = h.Name, h.Qty, h.CostBasis, h.BuyDate
+	}
+	if !s.APIOnline && !hasReal {
+		return "8010 现在连不上，实时账户和行情都读不到，我先不瞎猜；恢复后马上给你做分析～"
+	}
 
 	// Market data (read-only).
 	kd, kerr := a.client.fetchKline(code, 60)
 	tech, hasTech := computeTech(kd.Bars)
 	name := kd.Name
 	if name == "" && isHolding {
-		name = h.Name
+		name = hName
 	}
 
 	price := 0.0
 	if s.HasQuote && s.Quote.Code == code && s.Quote.Price > 0 {
 		price = s.Quote.Price
 	}
+	if price <= 0 && realHold {
+		for _, p := range realBook.Positions {
+			if p.Code == code && p.Price > 0 {
+				price = p.Price
+			}
+		}
+	}
 	if price <= 0 && hasTech {
 		price = tech.Close
 	}
 	if price <= 0 && isHolding {
-		price = h.CostBasis
+		price = hCost
 	}
 
 	var b strings.Builder
 	title := "个股技术面"
 	if isHolding {
 		title = "持仓专业分析"
+	}
+	if realHold {
+		title = "实盘持仓专业分析"
 	}
 	if name != "" {
 		fmt.Fprintf(&b, "【%s · %s %s】\n", title, code, name)
@@ -286,36 +333,47 @@ func (a *Assistant) BuildAdvice(s *Snapshot, wantCode string) string {
 	}
 	stopPrice := 0.0
 	breakeven := 0.0
-	if isHolding && h.CostBasis > 0 {
-		stopPrice = h.CostBasis * (1 + stopPct)
+	if isHolding && hCost > 0 {
+		if !realHold {
+			stopPrice = hCost * (1 + stopPct)
+		}
 		sellPct := a.rules.Cost.SellTotalPct
 		if sellPct <= 0 {
 			sellPct = 0.001
 		}
-		breakeven = h.CostBasis / (1 - sellPct)
+		breakeven = hCost / (1 - sellPct)
 	}
 
 	// 1) Account & position facts
 	if isHolding {
-		mkt := price * float64(h.Qty)
-		equity := s.State.Cash + mkt
+		mkt := price * float64(hQty)
+		equity, cash := s.State.Cash, s.State.Cash
+		acct := "纸面策略账本"
+		if realHold {
+			equity, cash, acct = realBook.TotalAssets, realBook.Cash, "东方财富实盘"
+			if mkt <= 0 {
+				mkt = float64(hQty) * hCost
+			}
+		} else {
+			equity = cash + mkt
+		}
 		weight := 0.0
 		if equity > 0 {
 			weight = mkt / equity * 100
 		}
-		fmt.Fprintf(&b, "%s、账户与持仓\n", next())
-		fmt.Fprintf(&b, "• 总权益 ¥%.2f（现金 ¥%.2f + 持仓市值 ¥%.2f），仓位 %.1f%%\n",
-			equity, s.State.Cash, mkt, weight)
-		amt, pct := s.PnL()
-		if price > 0 && h.CostBasis > 0 {
-			amt = (price - h.CostBasis) * float64(h.Qty)
-			pct = (price/h.CostBasis - 1) * 100
+		fmt.Fprintf(&b, "%s、账户与持仓（%s）\n", next(), acct)
+		fmt.Fprintf(&b, "• 总资产 ¥%.2f（可用现金 ¥%.2f + 持仓市值 ¥%.2f），该仓位占比 %.1f%%\n",
+			equity, cash, mkt, weight)
+		amt, pct := 0.0, 0.0
+		if price > 0 && hCost > 0 {
+			amt = (price - hCost) * float64(hQty)
+			pct = (price/hCost - 1) * 100
 		}
 		tag := "浮盈"
 		if amt < 0 {
 			tag = "浮亏"
 		}
-		fmt.Fprintf(&b, "• 成本 %.3f，现价 %.2f，%s %+.2f 元 (%+.2f%%)\n", h.CostBasis, price, tag, amt, pct)
+		fmt.Fprintf(&b, "• 持仓 %d 股，成本 %.3f，现价 %.3f，%s %+.2f 元 (%+.2f%%)\n", hQty, hCost, price, tag, amt, pct)
 	} else if price > 0 {
 		fmt.Fprintf(&b, "%s、当前状态\n", next())
 		chg := ""
@@ -346,32 +404,47 @@ func (a *Assistant) BuildAdvice(s *Snapshot, wantCode string) string {
 	}
 
 	// 3) Rules & risk/reward (holding only)
-	if isHolding && price > 0 && h.CostBasis > 0 {
-		fmt.Fprintf(&b, "%s、规则约束与风险收益（真源 %s / %s）\n", next(), a.rules.Version, a.rules.Revision)
-		fmt.Fprintf(&b, "• 止损价 %.2f（%.0f%%），距现价 %+.2f%%；保本价 %.2f（含卖出费用）",
-			stopPrice, stopPct*100, (stopPrice/price-1)*100, breakeven)
-		if price >= breakeven {
-			fmt.Fprintf(&b, "，现价已在保本价之上 %.2f%%\n", (price/breakeven-1)*100)
-		} else {
-			fmt.Fprintf(&b, "，回本还需 +%.2f%%\n", (breakeven/price-1)*100)
-		}
-		if hasTech && tech.High20 > price && stopPrice < price {
-			up := (tech.High20/price - 1) * 100
-			down := (1 - stopPrice/price) * 100
-			if down > 0 {
-				fmt.Fprintf(&b, "• 风险收益：向上至20日高点空间 +%.2f%%，向下至止损空间 -%.2f%%，盈亏比 %.2f（收益/风险）\n",
-					up, down, up/down)
+	if isHolding && price > 0 && hCost > 0 {
+		if realHold {
+			fmt.Fprintf(&b, "%s、实盘回本纪律与风险收益\n", next())
+			fmt.Fprintf(&b, "• 回本价 %.3f（成本，含卖出手续费保本约 %.3f）；现价 %.3f ", hCost, breakeven, price)
+			if price >= breakeven {
+				fmt.Fprintf(&b, "已在含费保本价上方 %.2f%%\n", (price/breakeven-1)*100)
+			} else {
+				fmt.Fprintf(&b, "距含费保本价还差 +%.2f%%\n", (breakeven/price-1)*100)
 			}
-		}
-		if h.BuyDate != "" {
-			if bd, err := time.ParseInLocation("2006-01-02", h.BuyDate[:minInt(10, len(h.BuyDate))], time.Local); err == nil {
-				days := int(time.Since(bd).Hours() / 24)
-				if days == 0 {
-					fmt.Fprintf(&b, "• 持仓：%s 买入（今日），A 股 T+1，下一交易日起才进入出场监测；上限 %d 个交易日\n",
-						h.BuyDate[:minInt(10, len(h.BuyDate))], a.rules.Exit.MaxHoldTradingDays)
-				} else {
-					fmt.Fprintf(&b, "• 持仓：%s 买入，已过 %d 个自然日；上限 %d 个交易日\n",
-						h.BuyDate[:minInt(10, len(h.BuyDate))], days, a.rules.Exit.MaxHoldTradingDays)
+			fmt.Fprintf(&b, "• 实盘口径（real_account_holdings.json）：回到成本价附近减亏了结、不割肉；不套用纸面策略的 %.0f%% 止损\n", -stopPct*100)
+			if hasTech && tech.High20 > price {
+				fmt.Fprintf(&b, "• 区间参考：上方至20日高点 %.2f（+%.2f%%）；下方至20日低点 %.2f（%.2f%%）\n",
+					tech.High20, (tech.High20/price-1)*100, tech.Low20, (tech.Low20/price-1)*100)
+			}
+		} else {
+			fmt.Fprintf(&b, "%s、规则约束与风险收益（真源 %s / %s）\n", next(), a.rules.Version, a.rules.Revision)
+			fmt.Fprintf(&b, "• 止损价 %.2f（%.0f%%），距现价 %+.2f%%；保本价 %.2f（含卖出费用）",
+				stopPrice, stopPct*100, (stopPrice/price-1)*100, breakeven)
+			if price >= breakeven {
+				fmt.Fprintf(&b, "，现价已在保本价之上 %.2f%%\n", (price/breakeven-1)*100)
+			} else {
+				fmt.Fprintf(&b, "，回本还需 +%.2f%%\n", (breakeven/price-1)*100)
+			}
+			if hasTech && tech.High20 > price && stopPrice < price {
+				up := (tech.High20/price - 1) * 100
+				down := (1 - stopPrice/price) * 100
+				if down > 0 {
+					fmt.Fprintf(&b, "• 风险收益：向上至20日高点空间 +%.2f%%，向下至止损空间 -%.2f%%，盈亏比 %.2f（收益/风险）\n",
+						up, down, up/down)
+				}
+			}
+			if hBuyDate != "" {
+				if bd, err := time.ParseInLocation("2006-01-02", hBuyDate[:minInt(10, len(hBuyDate))], time.Local); err == nil {
+					days := int(time.Since(bd).Hours() / 24)
+					if days == 0 {
+						fmt.Fprintf(&b, "• 持仓：%s 买入（今日），A 股 T+1，下一交易日起才进入出场监测；上限 %d 个交易日\n",
+							hBuyDate[:minInt(10, len(hBuyDate))], a.rules.Exit.MaxHoldTradingDays)
+					} else {
+						fmt.Fprintf(&b, "• 持仓：%s 买入，已过 %d 个自然日；上限 %d 个交易日\n",
+							hBuyDate[:minInt(10, len(hBuyDate))], days, a.rules.Exit.MaxHoldTradingDays)
+					}
 				}
 			}
 		}
@@ -390,17 +463,25 @@ func (a *Assistant) BuildAdvice(s *Snapshot, wantCode string) string {
 
 	// Conclusion: strictly descriptive + rule-based, never an order instruction.
 	var s2 []string
-	if isHolding && price > 0 && h.CostBasis > 0 {
-		switch {
-		case price <= stopPrice:
-			s2 = append(s2, fmt.Sprintf("现价 %.2f 已触及止损线 %.2f，按现行口径应执行止损流程（先挂触发现价×1.005 限价单，14:57 未触及按现价兜底，不跨日）", price, stopPrice))
-		case price >= breakeven:
-			s2 = append(s2, fmt.Sprintf("现价 %.2f 高于保本价 %.2f，按现行口径盘中可分批止盈，具体档位与股数由盯盘目标价决定", price, breakeven))
-		default:
-			s2 = append(s2, fmt.Sprintf("现价 %.2f 在止损线与保本价之间，距止损 %.2f%%，按现行口径继续持有观察，跌破止损再按 -5%% 流程处理", price, (1-stopPrice/price)*100))
-		}
-		if h.BuyDate != "" && strings.HasPrefix(h.BuyDate, time.Now().Format("2006-01-02")) {
-			s2 = append(s2, "买入当日受 T+1 限制不可卖出，明日起才开始盯出场")
+	if isHolding && price > 0 && hCost > 0 {
+		if realHold {
+			if price >= breakeven {
+				s2 = append(s2, fmt.Sprintf("现价 %.3f 已回到含费保本价 %.3f 上方，按实盘回本纪律可考虑减亏了结（不割肉）", price, breakeven))
+			} else {
+				s2 = append(s2, fmt.Sprintf("现价 %.3f 距含费保本价 %.3f 还差 +%.2f%%，实盘口径为回本减亏、不割肉，等待回归成本附近", price, breakeven, (breakeven/price-1)*100))
+			}
+		} else {
+			switch {
+			case price <= stopPrice:
+				s2 = append(s2, fmt.Sprintf("现价 %.2f 已触及止损线 %.2f，按现行口径应执行止损流程（先挂触发现价×1.005 限价单，14:57 未触及按现价兜底，不跨日）", price, stopPrice))
+			case price >= breakeven:
+				s2 = append(s2, fmt.Sprintf("现价 %.2f 高于保本价 %.2f，按现行口径盘中可分批止盈，具体档位与股数由盯盘目标价决定", price, breakeven))
+			default:
+				s2 = append(s2, fmt.Sprintf("现价 %.2f 在止损线与保本价之间，距止损 %.2f%%，按现行口径继续持有观察，跌破止损再按 -5%% 流程处理", price, (1-stopPrice/price)*100))
+			}
+			if hBuyDate != "" && strings.HasPrefix(hBuyDate, time.Now().Format("2006-01-02")) {
+				s2 = append(s2, "买入当日受 T+1 限制不可卖出，明日起才开始盯出场")
+			}
 		}
 	}
 	if hasTech {

@@ -146,7 +146,7 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 		if p.emitOnce("order:"+ok, 2*time.Hour) {
 			add(ProactiveEvent{
 				Key: "order:" + ok, Level: "info",
-				Title:  "明日委托已生成",
+				Title:  "纸面策略 · 明日委托已生成",
 				Body:   fmt.Sprintf("%s 限价 %.2f 元，计划 %d 股（约 ¥%.0f）", cur.Order.Code, cur.Order.LimitPrice, cur.Order.Qty, cur.Order.Amount),
 				Advice: "最终挂单价以 range_pricing 实时估值为准，明早开盘前留意确认。",
 				Action: "console",
@@ -168,7 +168,7 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 			}
 			add(ProactiveEvent{
 				Key: "ledger:" + lk, Level: "info",
-				Title:  verb + "：" + r.Code,
+				Title:  "纸面策略 · " + verb + "：" + r.Code,
 				Body:   fmt.Sprintf("%s %.2f 元 × %d 股", r.Date, r.Price, r.Qty),
 				Advice: "账本已由主链路落账，小助理只做只读播报。",
 				Action: "console",
@@ -193,7 +193,7 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 				if p.emitOnce(key, 30*time.Minute) {
 					add(ProactiveEvent{
 						Key: key, Level: "urgent",
-						Title:  fmt.Sprintf("%s 已触及止损线", h.Code),
+						Title:  fmt.Sprintf("纸面策略 %s 已触及止损线", h.Code),
 						Body:   fmt.Sprintf("现价 %.2f ≤ 止损价 %.2f，浮亏 %+.2f 元 (%+.2f%%)", price, stopPrice, amt, pct),
 						Advice: "按现行口径止损先挂「触发现价×1.005」限价单，14:57 未触及按现价兜底，不跨日；请尽快到控制台确认。",
 						Action: "console",
@@ -204,7 +204,7 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 				if p.emitOnce(key, 30*time.Minute) {
 					add(ProactiveEvent{
 						Key: key, Level: "warn",
-						Title:  fmt.Sprintf("%s 接近止损线", h.Code),
+						Title:  fmt.Sprintf("纸面策略 %s 接近止损线", h.Code),
 						Body:   fmt.Sprintf("现价 %.2f，止损价 %.2f，仅差 %.2f 元", price, stopPrice, price-stopPrice),
 						Advice: "留意盘中波动，止损口径为 -5% 挂限价单、14:57 兜底。",
 						Action: "console",
@@ -219,7 +219,7 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 			if p.emitOnce(key, time.Hour) {
 				add(ProactiveEvent{
 					Key: key, Level: "info",
-					Title:  fmt.Sprintf("%s 浮盈转正，已到保本区间", h.Code),
+					Title:  fmt.Sprintf("纸面策略 %s 浮盈转正，已到保本区间", h.Code),
 					Body:   fmt.Sprintf("现价 %.2f，浮盈 %+.2f 元 (%+.2f%%)", price, amt, pct),
 					Advice: "按现行口径，盘中达到保本价即可开始分批止盈，具体档位以盯盘目标价为准。",
 					Action: "console",
@@ -237,7 +237,7 @@ func (p *proactiveState) detect(cur *Snapshot, rules ruleDigest) []ProactiveEven
 					if p.emitOnce(key, 6*time.Hour) {
 						add(ProactiveEvent{
 							Key: key, Level: "warn",
-							Title:  fmt.Sprintf("%s 临近持仓到期", h.Code),
+							Title:  fmt.Sprintf("纸面策略 %s 临近持仓到期", h.Code),
 							Body:   fmt.Sprintf("买入日 %s，已过 %d 个自然日（上限 %d 个交易日）", h.BuyDate[:10], elapsed, maxDays),
 							Advice: "最多持仓 10 个交易日，到期由盯盘兜底处理；可到控制台核对剩余天数。",
 							Action: "console",
@@ -286,7 +286,8 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 		})
 	}
 	if a.cfg.dailyOn() {
-		events = append(events, dailyScheduler{}.due(time.Now(), snap, a.assistant.rules, a.assistant.mem)...)
+		book, _ := a.assistant.realBook()
+		events = append(events, dailyScheduler{}.dueWithBook(time.Now(), snap, a.assistant.rules, a.assistant.mem, book)...)
 	}
 	if len(events) == 0 {
 		return
