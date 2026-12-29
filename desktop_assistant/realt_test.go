@@ -276,3 +276,141 @@ func TestParsePositionWithMissingQty(t *testing.T) {
 		t.Fatal("raw should contain missing-qty code")
 	}
 }
+
+func newTAlertTracker(t *testing.T, now time.Time, code string) *emTracker {
+	t.Helper()
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	tr := newEMTracker(Config{}, nil)
+	tr.tMu.Lock()
+	tr.tHistDay = now.Format("20060102")
+	tr.tHist = map[string]tHistCache{code: {
+		lows:  []float64{-0.02, -0.015, -0.01, -0.008, -0.005},
+		highs: []float64{0.005, 0.01, 0.015, 0.02, 0.03},
+		at:    now,
+	}}
+	tr.tMu.Unlock()
+	return tr
+}
+
+// A 30s poll can miss a spike: if today's high touched the sell target and the
+// last price already fell back, report a one-time "missed" note instead of an
+// actionable sell alert; a later return to the high still fires the real alert.
+func TestCheckTAlertsSellMissedThenReturns(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 30, 0, 0, time.Local)
+	tr := newTAlertTracker(t, now, "588780")
+	book := EMPositionBook{Positions: []EMPosition{{Code: "588780", Name: "科创芯片设计ETF", Qty: 21700, Avail: 21700, Cost: 0.756, Price: 0.668}}}
+	q := Quote{Code: "588780", PrevClose: 0.67, Price: 0.668, High: 0.695, Low: 0.666}
+	evs := tr.checkTAlerts(book, map[string]Quote{"588780": q}, now)
+	if len(evs) != 1 || evs[0].Level != "info" || !strings.Contains(evs[0].Title, "高抛错过") {
+		t.Fatalf("want one missed note, got %+v", evs)
+	}
+	if !strings.Contains(evs[0].Body, "曾冲到高抛价") || !strings.Contains(evs[0].Body, "已回落") {
+		t.Fatalf("unexpected missed body: %+v", evs[0])
+	}
+	if again := tr.checkTAlerts(book, map[string]Quote{"588780": q}, now); len(again) != 0 {
+		t.Fatalf("missed note should be deduped, got %+v", again)
+	}
+	// Price comes back to the target → the actionable alert must still fire.
+	hi := tr.tPlanCache()["588780"].SellPrice
+	q2 := Quote{Code: "588780", PrevClose: 0.67, Price: hi, High: hi, Low: 0.666}
+	evs = tr.checkTAlerts(book, map[string]Quote{"588780": q2}, now.Add(10*time.Minute))
+	if len(evs) != 1 || !strings.Contains(evs[0].Title, "高抛到价") {
+		t.Fatalf("want sell alert when price returns to target, got %+v", evs)
+	}
+}
+
+// An open 做T cycle alerts when the price falls to the buy-back level; the
+// day-low printed before the sell must not trigger a false alert.
+func TestCheckTAlertsBuyTouchedAfterCycleOpen(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 30, 0, 0, time.Local)
+	tr := newTAlertTracker(t, now, "588780")
+	tr.tState = TState{Cycles: []TCycle{{
+		ID: "588780-20261229-100000", Code: "588780", Name: "科创芯片设计ETF",
+		Day: "2026-12-29", Qty: 5400, SellPrice: 0.676, BuyPrice: 0.668, Status: "open",
+	}}}
+	book := EMPositionBook{Positions: []EMPosition{{Code: "588780", Name: "科创芯片设计ETF", Qty: 21700, Avail: 21700, Cost: 0.756, Price: 0.675}}}
+	// Pre-existing day low 0.664 was printed before the sell → must not alert.
+	q1 := Quote{Code: "588780", PrevClose: 0.67, Price: 0.675, High: 0.678, Low: 0.664}
+	if evs := tr.checkTAlerts(book, map[string]Quote{"588780": q1}, now); len(evs) != 0 {
+		t.Fatalf("pre-sell day low must not alert, got %+v", evs)
+	}
+	// Price actually drops to the buy-back level after the cycle opened.
+	q2 := Quote{Code: "588780", PrevClose: 0.67, Price: 0.667, High: 0.678, Low: 0.664}
+	evs := tr.checkTAlerts(book, map[string]Quote{"588780": q2}, now.Add(time.Minute))
+	if len(evs) != 1 || !strings.Contains(evs[0].Title, "回补到价") || !strings.Contains(evs[0].Body, "现价 0.667") {
+		t.Fatalf("unexpected buy alert: %+v", evs)
+	}
+}
+
+// After a round is registered as done, the same day is allowed to alert again
+// for the next swing (高抛低吸多轮).
+func TestCheckTAlertsAllowsNextRoundSameDay(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 30, 0, 0, time.Local)
+	tr := newTAlertTracker(t, now, "588780")
+	book := EMPositionBook{Positions: []EMPosition{{Code: "588780", Name: "科创芯片设计ETF", Qty: 21700, Avail: 21700, Cost: 0.756, Price: 0.696}}}
+	tr.tState = TState{Cycles: []TCycle{{
+		ID: "588780-20261229-094500", Code: "588780", Day: "2026-12-29",
+		Qty: 5400, SellPrice: 0.675, BuyPrice: 0.665, Status: "done", ClosedQty: 5400,
+	}}}
+	// Round 0 alert already emitted earlier today.
+	tr.seen["t:sell:588780:20261229:0"] = time.Now()
+	q := Quote{Code: "588780", PrevClose: 0.67, Price: 0.696, High: 0.696, Low: 0.668}
+	evs := tr.checkTAlerts(book, map[string]Quote{"588780": q}, now)
+	if len(evs) != 1 || !strings.Contains(evs[0].Key, "t:sell:588780:20261229:1") {
+		t.Fatalf("expected second-round sell alert, got %+v", evs)
+	}
+}
+
+// After a 高抛 alert, if the user sold without replying and price falls back to
+// the buy-back level, the assistant must still remind them to buy back.
+func TestCheckTAlertsHintBuyAfterUnreportedSell(t *testing.T) {
+	now := time.Date(2026, 12, 29, 10, 30, 0, 0, time.Local)
+	tr := newTAlertTracker(t, now, "588780")
+	book := EMPositionBook{Positions: []EMPosition{{Code: "588780", Name: "科创芯片设计ETF", Qty: 21700, Avail: 21700, Cost: 0.756, Price: 0.696}}}
+	q := Quote{Code: "588780", PrevClose: 0.67, Price: 0.696, High: 0.696, Low: 0.666}
+	if evs := tr.checkTAlerts(book, map[string]Quote{"588780": q}, now); len(evs) != 1 || !strings.Contains(evs[0].Title, "高抛到价") {
+		t.Fatalf("expected sell alert first, got %+v", evs)
+	}
+	buy := tr.tPlanCache()["588780"].BuyPrice
+	if buy <= 0 || buy >= 0.696 {
+		t.Fatalf("unexpected buy-back price %.3f", buy)
+	}
+	// No open cycle registered; price drops to the buy-back level.
+	q2 := Quote{Code: "588780", PrevClose: 0.67, Price: buy, High: 0.696, Low: 0.666}
+	evs := tr.checkTAlerts(book, map[string]Quote{"588780": q2}, now.Add(35*time.Minute))
+	if len(evs) != 1 || !strings.Contains(evs[0].Title, "回补提醒") || !strings.Contains(evs[0].Title, "未登记") {
+		t.Fatalf("expected hint buy-back reminder, got %+v", evs)
+	}
+	// Fires only once.
+	if again := tr.checkTAlerts(book, map[string]Quote{"588780": q2}, now.Add(36*time.Minute)); len(again) != 0 {
+		t.Fatalf("hint reminder should be one-shot, got %+v", again)
+	}
+}
+
+// Briefings must not quote yesterday's cached plan: with no fresh plan cache
+// but fresh quotes present, tPlansForBrief recomputes without hitting network.
+func TestTPlansForBriefUsesFreshQuotes(t *testing.T) {
+	now := time.Now()
+	tr := newTAlertTracker(t, now, "588780")
+	book := EMPositionBook{
+		Positions: []EMPosition{{Code: "588780", Name: "科创芯片设计ETF", Qty: 21700, Avail: 21700, Cost: 0.756, Price: 0.666}},
+		Cash:      70.35,
+	}
+	tr.quotes = map[string]Quote{"588780": {Code: "588780", PrevClose: 0.67, Price: 0.666, High: 0.68, Low: 0.66}}
+	tr.quotesAt = now
+	plans := tr.tPlansForBrief(book)
+	plan, ok := plans["588780"]
+	if !ok || !plan.OK {
+		t.Fatalf("expected fresh plan, got %+v", plans)
+	}
+	if tr.tPlansAt.IsZero() {
+		t.Fatal("tPlansAt should be stamped after refresh")
+	}
+	line := tr.tBriefLine(book)
+	if !strings.Contains(line, "588780 做T") || !strings.Contains(line, "高抛") {
+		t.Fatalf("brief line missing plan: %q", line)
+	}
+}
+
+// After a 高抛 alert, if the user sold without replying and price falls back to
+// the buy-back level, the assistant must still remind them to buy back.

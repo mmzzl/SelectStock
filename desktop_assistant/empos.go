@@ -677,6 +677,9 @@ type emTracker struct {
 	tCfg     TConfig
 	tState   TState
 	tPlans   map[string]TPlan
+	tPlansAt time.Time
+	tHints   map[string]tHint
+	tOpenLow map[string]float64
 	tHistDay string
 	tHist    map[string]tHistCache
 }

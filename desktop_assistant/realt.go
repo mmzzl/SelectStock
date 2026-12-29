@@ -713,6 +713,8 @@ func (t *emTracker) initT(cfg *TConfig) {
 	}
 	t.tState = loadTState()
 	t.tPlans = map[string]TPlan{}
+	t.tHints = map[string]tHint{}
+	t.tOpenLow = map[string]float64{}
 	t.tHist = map[string]tHistCache{}
 }
 
@@ -767,6 +769,87 @@ func (t *emTracker) buildTPlans(book EMPositionBook, qs map[string]Quote, now ti
 	return out
 }
 
+// tHint remembers a 高抛 alert we fired today so that, even if the user sold
+// in the broker without replying, we can still remind them when price falls
+// back to the buy-back level.
+type tHint struct {
+	SellPrice float64
+	BuyPrice  float64
+	Qty       int
+	Day       string
+	At        time.Time
+	LowAfter  float64 // lowest price observed since the alert
+}
+
+// noteCycleLow tracks the lowest price seen while a 做T cycle is open, so the
+// buy-back alert never uses a day-low that printed before the user sold.
+func (t *emTracker) noteCycleLow(cycleID string, price float64) float64 {
+	t.tMu.Lock()
+	defer t.tMu.Unlock()
+	if t.tOpenLow == nil || len(t.tOpenLow) > 32 {
+		t.tOpenLow = map[string]float64{}
+	}
+	lo, ok := t.tOpenLow[cycleID]
+	if !ok || price < lo {
+		lo = price
+		t.tOpenLow[cycleID] = lo
+	}
+	return lo
+}
+
+// seenWithin reports whether a dedup key was already used within window.
+func (t *emTracker) seenWithin(key string, window time.Duration) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	last, ok := t.seen[key]
+	return ok && time.Since(last) < window
+}
+
+func belowBuyNote(plan TPlan, price float64) string {
+	switch {
+	case price < plan.BuyPrice:
+		return fmt.Sprintf("（已低于当时回补价 %s）", fmtPrice(plan.Code, plan.BuyPrice))
+	case price == plan.BuyPrice:
+		return fmt.Sprintf("（已到当时回补价 %s 附近）", fmtPrice(plan.Code, plan.BuyPrice))
+	}
+	return ""
+}
+
+func (t *emTracker) setTHint(code string, h tHint) {
+	t.tMu.Lock()
+	if t.tHints == nil {
+		t.tHints = map[string]tHint{}
+	}
+	t.tHints[code] = h
+	t.tMu.Unlock()
+}
+
+func (t *emTracker) getTHint(code string) (tHint, bool) {
+	t.tMu.Lock()
+	defer t.tMu.Unlock()
+	h, ok := t.tHints[code]
+	return h, ok
+}
+
+func (t *emTracker) clearTHint(code string) {
+	t.tMu.Lock()
+	delete(t.tHints, code)
+	t.tMu.Unlock()
+}
+
+// tClosedRounds counts completed 做T rounds for code on a given day so the
+// alert dedup keys allow another round after one is finished.
+func tClosedRounds(st TState, code string, now time.Time) int {
+	day := now.Format("2006-01-02")
+	n := 0
+	for _, c := range st.Cycles {
+		if c.Code == code && c.Day == day && c.Status == "done" {
+			n++
+		}
+	}
+	return n
+}
+
 // checkTAlerts watches 高抛 / 回补 / 尾盘回补 triggers during the session.
 // Read-only: it only emits alerts; the user places orders manually.
 func (t *emTracker) checkTAlerts(book EMPositionBook, qs map[string]Quote, now time.Time) []ProactiveEvent {
@@ -788,14 +871,21 @@ func (t *emTracker) checkTAlerts(book EMPositionBook, qs map[string]Quote, now t
 		lows, highs := t.histFor(p.Code, now)
 		plan := buildTPlan(p, q, lows, highs, now, cfg)
 		plans[p.Code] = plan
-		if !plan.OK {
-			continue
-		}
 		tk := priceTick(p.Code)
 		open := openTCycle(st, p.Code)
 		if open == nil {
-			if q.Price >= plan.SellPrice-tk/2 {
-				key := fmt.Sprintf("t:sell:%s:%s", p.Code, day)
+			if !plan.OK {
+				continue
+			}
+			// Detect the touch with the intraday high as well: a 30s poll can
+			// miss a spike that printed and fell back between ticks. Only an
+			// at-price touch is actionable; a pullback is reported as "missed"
+			// so a later return to the high can still fire the real alert.
+			atNow := q.Price >= plan.SellPrice-tk/2
+			touched := atNow || (q.High > 0 && q.High >= plan.SellPrice-tk/2)
+			round := tClosedRounds(st, p.Code, now)
+			if atNow {
+				key := fmt.Sprintf("t:sell:%s:%s:%d", p.Code, day, round)
 				if t.allow(key, 12*time.Hour) {
 					out = append(out, ProactiveEvent{
 						Key: key, Level: "warn",
@@ -806,27 +896,87 @@ func (t *emTracker) checkTAlerts(book EMPositionBook, qs map[string]Quote, now t
 						Advice: fmt.Sprintf("在东方财富手动挂限价卖单 %s×%d份；成交后回我「%s 卖了 %d 份 %s」登记，我接着盯回补价。小助理不代下单。",
 							fmtPrice(p.Code, plan.SellPrice), plan.Qty, p.Code, plan.Qty, fmtPrice(p.Code, plan.SellPrice)),
 					})
+					t.setTHint(p.Code, tHint{SellPrice: plan.SellPrice, BuyPrice: plan.BuyPrice, Qty: plan.Qty, Day: day, At: now, LowAfter: q.Price})
+				}
+			} else if touched && now.Hour()*60+now.Minute() < 15*60 {
+				// A missed-high note is only useful while there is still time to
+				// act; skip it in the closing window / after the close.
+				sellKey := fmt.Sprintf("t:sell:%s:%s:%d", p.Code, day, round)
+				key := fmt.Sprintf("t:sellmiss:%s:%s:%d", p.Code, day, round)
+				if !t.seenWithin(sellKey, 12*time.Hour) && t.allow(key, 12*time.Hour) {
+					out = append(out, ProactiveEvent{
+						Key: key, Level: "info",
+						Title: fmt.Sprintf("做T·高抛错过 %s %s", p.Code, fmtPrice(p.Code, plan.SellPrice)),
+						Body: fmt.Sprintf("今日最高 %s 曾冲到高抛价 %s，现价 %s 已回落%s；这轮没挂单卖出就错过了，不建议现价追卖。",
+							fmtPrice(p.Code, q.High), fmtPrice(p.Code, plan.SellPrice), fmtPrice(p.Code, q.Price), belowBuyNote(plan, q.Price)),
+						Advice: fmt.Sprintf("想再做可挂 %s 的限价卖单等回抽，或等下一次冲高提醒（完成一轮后同一天还能再做一轮）。不代下单。", fmtPrice(p.Code, plan.SellPrice)),
+					})
+				}
+			}
+			// No open cycle, but a 高抛 alert fired earlier today: if price then
+			// falls back to the buy-back level, remind again even when the user
+			// sold in the broker without reporting the fill.
+			if h, ok := t.getTHint(p.Code); ok && h.Day == day {
+				if q.Price < h.LowAfter || h.LowAfter <= 0 {
+					h.LowAfter = q.Price
+					t.setTHint(p.Code, h)
+				}
+				hitNow := q.Price <= h.BuyPrice+tk/2
+				hitLow := h.LowAfter <= h.BuyPrice+tk/2
+				if hitNow || hitLow {
+					key := fmt.Sprintf("t:hintbuy:%s:%s", p.Code, h.At.Format("150405"))
+					if t.allow(key, 12*time.Hour) {
+						t.clearTHint(p.Code)
+						est := (h.SellPrice-h.BuyPrice)*float64(h.Qty) - tFee(h.Qty, h.SellPrice, p.Code, "sell", cfg) - tFee(h.Qty, h.BuyPrice, p.Code, "buy", cfg)
+						adj := tAdjustedCost(p.Cost, p.Qty, tRealizedForCode(st, p.Code)+est)
+						when := fmt.Sprintf("%s 提醒过高抛 %s×%d份", h.At.Format("15:04"), fmtPrice(p.Code, h.SellPrice), h.Qty)
+						if !hitNow {
+							when = fmt.Sprintf("%s 提醒过高抛 %s×%d份，之后最低 %s 已触及回补价（现价 %s）", h.At.Format("15:04"), fmtPrice(p.Code, h.SellPrice), h.Qty, fmtPrice(p.Code, h.LowAfter), fmtPrice(p.Code, q.Price))
+						}
+						out = append(out, ProactiveEvent{
+							Key: key, Level: "warn",
+							Title: fmt.Sprintf("做T·回补提醒 %s %s（高抛后未登记）", p.Code, fmtPrice(p.Code, h.BuyPrice)),
+							Body: fmt.Sprintf("%s：若你已在客户端卖出，现在买回 %d 份可锁定价差约 ¥%.2f，摊薄成本 %.4f→%.4f；没卖或已改主意就忽略这条。",
+								when, h.Qty, est, p.Cost, adj),
+							Advice: fmt.Sprintf("手动挂限价买单 %s×%d份；成交后回我「%s 买回 %d 份 %s」登记台账（也可以先回「%s 卖了 %d 份 价格」补登记）。不代下单。",
+								fmtPrice(p.Code, h.BuyPrice), h.Qty, p.Code, h.Qty, fmtPrice(p.Code, h.BuyPrice), p.Code, h.Qty),
+						})
+					}
 				}
 			}
 			continue
 		}
-		if q.Price <= open.BuyPrice+tk/2 {
-			key := fmt.Sprintf("t:buy:%s:%s", p.Code, day)
+
+		// An open cycle only needs its sell price and buy-back target; it must
+		// still be watched even when today's new plan is not viable.
+		t.clearTHint(p.Code)
+		lo := t.noteCycleLow(open.ID, q.Price)
+		bAtNow := q.Price <= open.BuyPrice+tk/2
+		bTouched := bAtNow || lo <= open.BuyPrice+tk/2
+		if bTouched {
+			key := fmt.Sprintf("t:buy:%s:%s", p.Code, open.ID)
 			if t.allow(key, 12*time.Hour) {
 				est := (open.SellPrice-open.BuyPrice)*float64(open.Qty) - tFee(open.Qty, open.SellPrice, p.Code, "sell", cfg) - tFee(open.Qty, open.BuyPrice, p.Code, "buy", cfg)
+				body := fmt.Sprintf("现价 %s 已到回补价 %s：买回 %d 份（之前 %s 高抛）可锁定价差，预估净赚 ¥%.2f。",
+					fmtPrice(p.Code, q.Price), fmtPrice(p.Code, open.BuyPrice), open.Qty, fmtPrice(p.Code, open.SellPrice), est)
+				advice := fmt.Sprintf("在东方财富手动挂限价买单 %s×%d份；成交后回我「%s 买回 %d 份 %s」。不代下单。",
+					fmtPrice(p.Code, open.BuyPrice), open.Qty, p.Code, open.Qty, fmtPrice(p.Code, open.BuyPrice))
+				if !bAtNow {
+					body = fmt.Sprintf("高抛后最低 %s 曾触及回补价 %s，现价 %s 已反弹；买回 %d 份（之前 %s 高抛）可锁定价差，按回补价预估净赚 ¥%.2f。",
+						fmtPrice(p.Code, lo), fmtPrice(p.Code, open.BuyPrice), fmtPrice(p.Code, q.Price), open.Qty, fmtPrice(p.Code, open.SellPrice), est)
+					advice = fmt.Sprintf("还没买回的话可挂 %s 的限价买单等再回落；若尾盘 %s 前一直不回落，就按尾盘提醒决定现价买回还是保留减仓。成交后回我「%s 买回 %d 份 价格」。不代下单。",
+						fmtPrice(p.Code, open.BuyPrice), cfg.forceBackAt(), p.Code, open.Qty)
+				}
 				out = append(out, ProactiveEvent{
 					Key: key, Level: "warn",
 					Title: fmt.Sprintf("做T·回补到价 %s %s", p.Code, fmtPrice(p.Code, open.BuyPrice)),
-					Body: fmt.Sprintf("现价 %s 已到回补价 %s：买回 %d 份（之前 %s 高抛）可锁定价差，预估净赚 ¥%.2f。",
-						fmtPrice(p.Code, q.Price), fmtPrice(p.Code, open.BuyPrice), open.Qty, fmtPrice(p.Code, open.SellPrice), est),
-					Advice: fmt.Sprintf("在东方财富手动挂限价买单 %s×%d份；成交后回我「%s 买回 %d 份 %s」。不代下单。",
-						fmtPrice(p.Code, open.BuyPrice), open.Qty, p.Code, open.Qty, fmtPrice(p.Code, open.BuyPrice)),
+					Body: body, Advice: advice,
 				})
 			}
 			continue
 		}
 		if forceBackReached(now, cfg.forceBackAt()) {
-			key := fmt.Sprintf("t:tail:%s:%s", p.Code, day)
+			key := fmt.Sprintf("t:tail:%s:%s", p.Code, open.ID)
 			if t.allow(key, 12*time.Hour) {
 				diff := (q.Price - open.SellPrice) * float64(open.Qty)
 				if diff >= 0 {
@@ -851,6 +1001,7 @@ func (t *emTracker) checkTAlerts(book EMPositionBook, qs map[string]Quote, now t
 	}
 	t.tMu.Lock()
 	t.tPlans = plans
+	t.tPlansAt = now
 	t.tMu.Unlock()
 	return out
 }
@@ -909,12 +1060,70 @@ func (t *emTracker) tOverviewLines(book EMPositionBook) []string {
 	return out
 }
 
+// tPlansForBrief returns today's plans for briefings. Before the open (or
+// right after a restart) the per-tick cache is empty or yesterday's, so it
+// recomputes from cached quotes, falling back to a live Tencent fetch.
+func (t *emTracker) tPlansForBrief(book EMPositionBook) map[string]TPlan {
+	now := time.Now()
+	t.tMu.Lock()
+	plans := make(map[string]TPlan, len(t.tPlans))
+	for k, v := range t.tPlans {
+		plans[k] = v
+	}
+	fresh := !t.tPlansAt.IsZero() && now.Sub(t.tPlansAt) < 10*time.Minute && len(plans) >= len(book.Positions)
+	t.tMu.Unlock()
+	if fresh {
+		return plans
+	}
+	t.mu.Lock()
+	qAt := t.quotesAt
+	qs := map[string]Quote{}
+	for _, p := range book.Positions {
+		if q, ok := t.quotes[p.Code]; ok && q.Price > 0 {
+			qs[p.Code] = q
+		}
+	}
+	t.mu.Unlock()
+	needFetch := qAt.IsZero() || now.Sub(qAt) > 3*time.Minute || len(qs) < len(book.Positions)
+	if needFetch {
+		var wg sync.WaitGroup
+		var mu sync.Mutex
+		for _, p := range book.Positions {
+			if q, ok := qs[p.Code]; ok && q.Price > 0 {
+				continue
+			}
+			wg.Add(1)
+			go func(code string) {
+				defer wg.Done()
+				if q, err := fetchQuote(code); err == nil && q.Price > 0 {
+					mu.Lock()
+					qs[code] = q
+					mu.Unlock()
+				}
+			}(p.Code)
+		}
+		wg.Wait()
+	}
+	if len(qs) == 0 {
+		return plans
+	}
+	freshPlans := t.buildTPlans(book, qs, now)
+	if len(freshPlans) == 0 {
+		return plans
+	}
+	t.tMu.Lock()
+	t.tPlans = freshPlans
+	t.tPlansAt = now
+	t.tMu.Unlock()
+	return freshPlans
+}
+
 // tBriefLine is appended to the premarket / midday / close daily briefings.
 func (t *emTracker) tBriefLine(book EMPositionBook) string {
 	if t == nil || len(book.Positions) == 0 {
 		return ""
 	}
-	plans := t.tPlanCache()
+	plans := t.tPlansForBrief(book)
 	st := t.tStateCopy()
 	var parts []string
 	for _, p := range book.Positions {
@@ -1217,6 +1426,7 @@ func (t *emTracker) mergeQuotes(qs map[string]Quote, now time.Time) {
 	for k, v := range plans {
 		t.tPlans[k] = v
 	}
+	t.tPlansAt = now
 	t.tMu.Unlock()
 }
 
