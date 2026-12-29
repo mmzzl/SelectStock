@@ -423,8 +423,8 @@ func (a *assistantApp) viewExpanded(c *ui.Context) {
 				})
 			})
 
-			// Live overview (read-only): real EastMoney positions first, then
-			// the paper-book shadow account as a labelled one-line reference.
+			// Live overview (read-only): real EastMoney positions only; the paper
+			// book is never shown here (it is available on explicit request).
 			ui.Column(c).Padding(4, 12, 6, 12).Children(func() {
 				realShown := false
 				if a.assistant != nil {
@@ -437,8 +437,6 @@ func (a *assistantApp) viewExpanded(c *ui.Context) {
 					for _, line := range a.snap.SummaryLines() {
 						ui.Text(c, line).FontSize(11).TextColor(inkLight).Padding(1, 0)
 					}
-				} else if line := a.assistant.paperLine(&a.snap); line != "" {
-					ui.Text(c, line).FontSize(10).TextColor(inkMuted).Padding(1, 0)
 				}
 			})
 

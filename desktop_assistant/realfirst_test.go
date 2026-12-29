@@ -64,13 +64,16 @@ func TestRealAccountIsPrimaryInBubbleOverviewAndBriefings(t *testing.T) {
 		t.Fatalf("expected premarket briefing, got %+v", evs)
 	}
 	body := evs[0].Body
-	for _, want := range []string{"实盘", "588780", "002187", "回本价", "纸面策略"} {
+	for _, want := range []string{"实盘", "588780", "002187", "回本价"} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("real briefing missing %q: %s", want, body)
 		}
 	}
-	if strings.Contains(body, "持仓 002414") {
-		t.Fatalf("briefing presented paper holding as holdings: %s", body)
+	// Briefings must stay pure real-account: no shadow/paper holdings or orders.
+	for _, bad := range []string{"纸面", "影子", "002414", "000620"} {
+		if strings.Contains(body, bad) {
+			t.Fatalf("real briefing leaked paper content %q: %s", bad, body)
+		}
 	}
 }
 
@@ -84,9 +87,14 @@ func TestRealAccountAnswersPlainHoldingQuestions(t *testing.T) {
 	s := sampleSnapshot()
 
 	ans := a.localReply("现在持仓怎么样", &s)
-	for _, want := range []string{"实盘", "588780", "002187", "纸面策略"} {
+	for _, want := range []string{"实盘", "588780", "002187"} {
 		if !strings.Contains(ans, want) {
 			t.Fatalf("local reply missing %q:\n%s", want, ans)
+		}
+	}
+	for _, bad := range []string{"纸面", "影子", "002414"} {
+		if strings.Contains(ans, bad) {
+			t.Fatalf("plain holding reply leaked paper content %q:\n%s", bad, ans)
 		}
 	}
 	// Explicit paper question still shows the shadow account details.
@@ -163,5 +171,23 @@ func TestBuildAdviceUsesRealHoldings(t *testing.T) {
 	}
 	if strings.Contains(out, "002414") || strings.Contains(out, "止损价") {
 		t.Fatalf("real advice leaked paper rules/holding:\n%s", out)
+	}
+}
+
+// Paper-book proactive events must be classified so they can be suppressed
+// once a real-account snapshot exists.
+func TestPaperBookEventClassification(t *testing.T) {
+	paper := []string{"order:2026-12-30", "ledger:2026-12-29", "stop:hit:002414:2026-12-29",
+		"stop:near:002414:2026-12-29", "breakeven:002414:2026-12-29", "expiry:002414:2026-12-29"}
+	real := []string{"em:nearbe:588780:2026-12-29", "t:sell:588780:20261229:0", "daily:2026-12-29|close", "msg:x"}
+	for _, k := range paper {
+		if !paperBookEvent(k) {
+			t.Fatalf("expected paper event: %s", k)
+		}
+	}
+	for _, k := range real {
+		if paperBookEvent(k) {
+			t.Fatalf("real event misclassified as paper: %s", k)
+		}
 	}
 }

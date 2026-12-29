@@ -285,8 +285,20 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 			Title: "你设的提醒到点了", Body: r.Text,
 		})
 	}
+	book, hasReal := a.assistant.realBook()
+	if hasReal {
+		// The assistant watches the user's real brokerage account. Paper-book
+		// (shadow account) events are suppressed so notifications, bubbles and
+		// the chat log never mix 002414/000620 into real-account monitoring.
+		kept := events[:0]
+		for _, ev := range events {
+			if !paperBookEvent(ev.Key) {
+				kept = append(kept, ev)
+			}
+		}
+		events = kept
+	}
 	if a.cfg.dailyOn() {
-		book, _ := a.assistant.realBook()
 		devs := dailyScheduler{}.dueWithBook(time.Now(), snap, a.assistant.rules, a.assistant.mem, book)
 		if a.assistant.em != nil && len(devs) > 0 {
 			for i := range devs {
@@ -305,6 +317,17 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 		return
 	}
 	e.emit(a, events)
+}
+
+// paperBookEvent reports whether an event originates from the SelectStock
+// paper book (shadow account) rather than the user's real brokerage account.
+func paperBookEvent(key string) bool {
+	for _, p := range []string{"order:", "ledger:", "stop:", "stop:near:", "breakeven:", "expiry:"} {
+		if strings.HasPrefix(key, p) {
+			return true
+		}
+	}
+	return false
 }
 
 // emit delivers proactive events to bubble, chat log, voice and desktop

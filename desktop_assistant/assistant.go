@@ -216,11 +216,7 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 		if !mentionsPaper(q) {
 			if _, ok := a.realBook(); ok {
 				lines := a.realOverviewLines()
-				reply := strings.Join(lines[:min(len(lines), 8)], "\n")
-				if pl := a.paperLine(s); pl != "" {
-					reply += "\n" + pl + "（仅策略跟踪，不是你的真实持仓）"
-				}
-				return reply
+				return strings.Join(lines[:min(len(lines), 8)], "\n")
 			}
 		}
 		if !s.APIOnline {

@@ -1103,7 +1103,7 @@ func (a *Assistant) emContext() string {
 		sb.WriteString(b.Summary())
 		sb.WriteString("\n")
 	}
-	sb.WriteString("用户问「持仓 / 账户 / 仓位 / 赚了多少 / 浮盈」时默认指这个实盘账户，请优先使用本段数据或 get_em_positions / refresh_em_positions；只有用户明确说「纸面 / 模拟 / 影子」时才引用纸面策略账本。实盘口径：回到成本价（含费保本）附近减亏了结、不割肉，不套用纸面 -5% 止损。不要编造数字，不要与纸面账本混在一起。\n")
+	sb.WriteString("用户问「持仓 / 账户 / 仓位 / 赚了多少 / 浮盈」时默认指这个实盘账户，请优先使用本段数据或 get_em_positions / refresh_em_positions；只有用户明确说「纸面 / 模拟 / 影子」时才引用纸面策略账本。实盘口径：回到成本价（含费保本）附近减亏了结、不割肉，不套用纸面 -5% 止损。不要编造数字，不要与纸面账本混在一起；回答里不要主动提纸面策略/影子账号（除非用户明确问「纸面/影子」）。\n")
 	sb.WriteString(a.tPromptBlock())
 	return sb.String()
 }

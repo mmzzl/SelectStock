@@ -9,8 +9,9 @@ import (
 // dailyTask is a fixed-time routine the assistant performs on trading weekdays
 // without being asked. Its content is grounded in the live read-only snapshot
 // and authoritative rules; it never places orders or modifies anything. When a
-// real-account snapshot is available (EastMoney), briefings describe the user's
-// actual holdings first; the paper book is only mentioned as 纸面策略.
+// real-account snapshot is available (EastMoney), briefings describe only the
+// user's actual holdings; the paper book never appears in them (it only shows
+// when the user explicitly asks about 纸面/影子 in chat).
 type dailyTask struct {
 	Key    string
 	At     string // "HH:MM" in local time
@@ -38,17 +39,12 @@ func realBreakevenGap(b EMPositionBook) string {
 var dailyTasks = []dailyTask{
 	{
 		Key: "premarket", At: "08:50", Title: "盘前简报", Level: "info",
-		Advice: "开盘前先看实盘持仓与回本价；纸面策略的委托价以 range_pricing 实时估值为准。",
+		Advice: "开盘前先看实盘持仓与回本价；做T计划会按实时行情动态更新。",
 		build: func(s *Snapshot, rules ruleDigest, book EMPositionBook) string {
 			if !book.UpdatedAt.IsZero() {
 				var b strings.Builder
 				b.WriteString(realBriefLine(book, false))
 				b.WriteString(realBreakevenGap(book))
-				if s.Order.Code != "" {
-					fmt.Fprintf(&b, " 纸面策略今日委托 %s 限价 %.2f 元 %d 股。", s.Order.Code, s.Order.LimitPrice, s.Order.Qty)
-				} else if s.Target.Code != "" {
-					fmt.Fprintf(&b, " 纸面策略盯价目标 %s 低吸 %.2f 元。", s.Target.Code, s.Target.LimitPrice)
-				}
 				if s.News.Counts.Risk > 0 {
 					fmt.Fprintf(&b, " 消息面风险 %d 条，留意公告。", s.News.Counts.Risk)
 				}
@@ -82,9 +78,6 @@ var dailyTasks = []dailyTask{
 				var b strings.Builder
 				b.WriteString(realBriefLine(book, true))
 				b.WriteString(realBreakevenGap(book))
-				if s.Order.Code != "" {
-					fmt.Fprintf(&b, " 纸面策略委托 %s 限价 %.2f 元，留意 9:25 开盘价是否成交或继续有效。", s.Order.Code, s.Order.LimitPrice)
-				}
 				return b.String()
 			}
 			var b strings.Builder
@@ -111,7 +104,7 @@ var dailyTasks = []dailyTask{
 	},
 	{
 		Key: "midday", At: "11:35", Title: "午间小结", Level: "info",
-		Advice: "实盘口径：回到成本价（含费保本）附近减亏了结、不割肉；纸面策略按 -5% 止损与保本止盈规则。",
+		Advice: "实盘口径：回到成本价（含费保本）附近减亏了结、不割肉。",
 		build: func(s *Snapshot, rules ruleDigest, book EMPositionBook) string {
 			if !book.UpdatedAt.IsZero() {
 				return "上午收盘：" + realBriefLine(book, true) + realBreakevenGap(book)
@@ -131,10 +124,10 @@ var dailyTasks = []dailyTask{
 	},
 	{
 		Key: "tail", At: "14:50", Title: "尾盘提醒", Level: "warn",
-		Advice: "实盘关注是否回到回本价；纸面止损挂单 14:57 未触及按现价兜底、不跨日。",
+		Advice: "实盘关注是否回到回本价；做T尾盘 14:45 未回落会提醒决定回补或保留减仓。",
 		build: func(s *Snapshot, rules ruleDigest, book EMPositionBook) string {
 			if !book.UpdatedAt.IsZero() {
-				return "临近收盘：" + realBriefLine(book, true) + realBreakevenGap(book) + " 纸面策略的止损/到期仓位由主链路 14:57 兜底处理。"
+				return "临近收盘：" + realBriefLine(book, true) + realBreakevenGap(book)
 			}
 			h := s.State.Holding
 			if h.Qty <= 0 {
@@ -152,21 +145,12 @@ var dailyTasks = []dailyTask{
 	},
 	{
 		Key: "close", At: "15:10", Title: "收盘日报", Level: "info",
-		Advice: "实盘持仓以东方财富客户端为准；纸面策略流水可到控制台核对。我这边只读播报、不碰账本。",
+		Advice: "实盘持仓以东方财富客户端为准；我这边只读播报、不碰账本。",
 		build: func(s *Snapshot, rules ruleDigest, book EMPositionBook) string {
 			if !book.UpdatedAt.IsZero() {
 				var b strings.Builder
 				b.WriteString(realBriefLine(book, true))
 				b.WriteString(realBreakevenGap(book))
-				if len(s.Ledger) > 0 {
-					r := s.Ledger[0]
-					if strings.HasPrefix(r.Date, time.Now().Format("2006-01-02")) {
-						fmt.Fprintf(&b, " 纸面策略今日成交 %s %s %.2f×%d。", r.Code, r.Action, r.Price, r.Qty)
-					}
-				}
-				if s.Order.Code != "" {
-					fmt.Fprintf(&b, " 纸面策略明日委托 %s 限价 %.2f 元。", s.Order.Code, s.Order.LimitPrice)
-				}
 				return b.String()
 			}
 			var b strings.Builder
