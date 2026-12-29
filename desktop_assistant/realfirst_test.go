@@ -191,3 +191,52 @@ func TestPaperBookEventClassification(t *testing.T) {
 		}
 	}
 }
+
+// Remote/Windows clients have no EastMoney MCP bridge: they must pull the
+// host OCR snapshot from the API so they still show the real account.
+func TestRemoteClientPullsRealBookFromAPI(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/paper-book/real-account" {
+			http.NotFound(w, r)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"success":true,"code":0,"message":"ok","data":{
+			"updated_at":"2026-12-29T16:33:10+08:00",
+			"total_assets":20892.55,"market_value":20822.2,"cash":70.35,
+			"total_pnl":-5794.6,"day_pnl":0,
+			"positions":[
+				{"code":"588780","name":"科创芯片设","qty":21700,"avail":21700,"cost":0.756,"price":0.666,"pnl":-1953,"pnl_pct":-11.9,"market_value":14452.2},
+				{"code":"002187","name":"广百股份","qty":1400,"avail":1400,"cost":7.294,"price":4.55,"pnl":-3841.6,"pnl_pct":-37.62,"market_value":6370}
+			]}}`))
+	}))
+	defer srv.Close()
+	client := &apiClient{cfg: Config{APIBase: srv.URL, Token: "tok"}, http: srv.Client()}
+	tr := newEMTracker(Config{}, nil)
+	tr.client = client
+	if tr.configured() {
+		t.Fatal("remote tracker must not pretend to have local em MCP")
+	}
+	if !tr.available() || !tr.remote() {
+		t.Fatal("remote tracker should be available through API")
+	}
+	_, _, err := tr.Refresh()
+	if err != nil {
+		t.Fatalf("remote refresh: %v", err)
+	}
+	b := tr.Current()
+	if len(b.Positions) != 2 || b.Positions[0].Code != "588780" || b.Positions[1].Code != "002187" {
+		t.Fatalf("remote book not populated: %+v", b)
+	}
+	if b.UpdatedAt.IsZero() || b.Cash != 70.35 {
+		t.Fatalf("remote book fields missing: %+v", b)
+	}
+	a := &Assistant{em: tr}
+	if got := a.realBubbleLine(); !strings.Contains(got, "实盘") || !strings.Contains(got, "588780") || strings.Contains(got, "002414") {
+		t.Fatalf("remote bubble should show real account: %q", got)
+	}
+	if got := strings.Join(a.realOverviewLines(), "\n"); strings.Contains(got, "002414") || !strings.Contains(got, "东方财富") {
+		t.Fatalf("remote overview should be real-only:\n%s", got)
+	}
+}

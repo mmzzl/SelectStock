@@ -707,6 +707,23 @@ func (t *emTracker) configured() bool {
 	return t != nil && t.mcp != nil && t.mcp.hasServer("em")
 }
 
+// remote reports whether this client is a remote/Windows instance without the
+// local EastMoney MCP bridge: it reads the host's OCR snapshot over the API.
+func (t *emTracker) remote() bool {
+	if t == nil || t.configured() || t.client == nil {
+		return false
+	}
+	// A remote/Windows client always carries a long-lived API token; a bare
+	// local test/offline instance (no token, no em MCP) is neither host nor remote.
+	return strings.TrimSpace(t.client.cfg.Token) != "" || strings.TrimSpace(os.Getenv("SELECTSTOCK_API_TOKEN")) != ""
+}
+
+// available reports whether real-account features can work on this client,
+// either through the local EastMoney MCP bridge (host) or the host API (remote).
+func (t *emTracker) available() bool {
+	return t != nil && (t.configured() || t.remote())
+}
+
 func (t *emTracker) hasData() bool {
 	if t == nil {
 		return false
@@ -787,8 +804,11 @@ func (t *emTracker) fetchPositions() (string, error) {
 // Refresh reads the positions tab from the EastMoney client, parses it,
 // persists the book and returns change events since the previous snapshot.
 func (t *emTracker) Refresh() (EMPositionBook, []ProactiveEvent, error) {
-	if t == nil || !t.configured() {
+	if t == nil || !t.available() {
 		return EMPositionBook{}, nil, errors.New("未配置东方财富 MCP（em）")
+	}
+	if t.remote() {
+		return t.refreshRemote()
 	}
 	t.refreshMu.Lock()
 	defer t.refreshMu.Unlock()
@@ -865,6 +885,44 @@ func (t *emTracker) Refresh() (EMPositionBook, []ProactiveEvent, error) {
 			Body:  fmt.Sprintf("已重新读取到 %d 只持仓（%s）", len(book.Positions), now.Format("15:04:05")),
 		})
 	}
+	if hadOld && !old.UpdatedAt.IsZero() {
+		events = append(events, diffEMBooks(old, book)...)
+	}
+	return t.Current(), events, nil
+}
+
+// refreshRemote pulls the host's real-account snapshot (published by the
+// host-side OCR monitor) through the read-only API. Used by remote/Windows
+// clients that have no local EastMoney MCP bridge.
+func (t *emTracker) refreshRemote() (EMPositionBook, []ProactiveEvent, error) {
+	var book EMPositionBook
+	if err := t.client.get("/api/v1/paper-book/real-account", &book); err != nil {
+		t.mu.Lock()
+		t.failing = true
+		t.lastErr = "读取主机实盘快照失败：" + err.Error()
+		t.lastAttempt = time.Now()
+		t.mu.Unlock()
+		return EMPositionBook{}, nil, errors.New(t.lastErr)
+	}
+	if book.UpdatedAt.IsZero() || len(book.Positions) == 0 {
+		t.mu.Lock()
+		t.failing = true
+		t.lastErr = "主机暂无实盘持仓快照（东方财富客户端可能未打开）"
+		t.lastAttempt = time.Now()
+		t.mu.Unlock()
+		return EMPositionBook{}, nil, errors.New(t.lastErr)
+	}
+	t.mu.Lock()
+	t.lastAttempt = time.Now()
+	old, hadOld := t.book, t.hasBook
+	t.book = book
+	t.hasBook = true
+	t.live = book.withQuotes(t.quotes, time.Now())
+	t.hasLive = true
+	t.lastErr = ""
+	t.failing = false
+	t.mu.Unlock()
+	var events []ProactiveEvent
 	if hadOld && !old.UpdatedAt.IsZero() {
 		events = append(events, diffEMBooks(old, book)...)
 	}
@@ -1006,7 +1064,7 @@ func (t *emTracker) FormatMonitorStatus() string {
 
 // emRefreshReply refreshes the EastMoney positions and returns a chat reply.
 func (a *Assistant) emRefreshReply() string {
-	if a.em == nil || !a.em.configured() {
+	if a.em == nil || !a.em.available() {
 		return "还没有接入东方财富客户端工具（em MCP），读不到实盘持仓。"
 	}
 	_, events, err := a.em.Refresh()
@@ -1028,7 +1086,7 @@ func (a *Assistant) emRefreshReply() string {
 // 「现在持仓怎么样」或「我赚了多少」 go here, while 纸面/影子 questions fall
 // through to the SelectStock paper book.
 func (a *Assistant) tryEMCommand(q string) (string, bool) {
-	if a.em == nil || !a.em.configured() {
+	if a.em == nil || !a.em.available() {
 		return "", false
 	}
 	if mentionsPaper(q) {
@@ -1062,7 +1120,7 @@ func (a *Assistant) tryEMCommand(q string) (string, bool) {
 		return reply, true
 	}
 	if book.UpdatedAt.IsZero() {
-		return "还没有实盘持仓缓存，我已经去东方财富客户端读一次了…", true
+		return "还没有实盘持仓缓存，我正在刷新一次实盘数据…", true
 	}
 	summary := book.Summary()
 	if time.Since(book.UpdatedAt) > 30*time.Minute {
@@ -1072,7 +1130,7 @@ func (a *Assistant) tryEMCommand(q string) (string, bool) {
 }
 
 func (a *Assistant) emMonitorStatusReply() string {
-	if a.em == nil || !a.em.configured() {
+	if a.em == nil || !a.em.available() {
 		return "还没有接入东方财富客户端工具（em MCP），暂时无法监控实盘持仓。"
 	}
 	b := a.em.Current()
@@ -1092,7 +1150,7 @@ func mentionsEM(q string) bool {
 // emContext is appended to the LLM system prompt so the model can answer real
 // account questions from the cached book and knows the refresh tools.
 func (a *Assistant) emContext() string {
-	if a.em == nil || !a.em.configured() {
+	if a.em == nil || !a.em.available() {
 		return ""
 	}
 	var sb strings.Builder
@@ -1110,7 +1168,7 @@ func (a *Assistant) emContext() string {
 
 // emOverviewLine is the compact real-position line shown in the expanded UI.
 func (t *emTracker) OverviewLine() string {
-	if t == nil || !t.configured() {
+	if t == nil || !t.available() {
 		return ""
 	}
 	b := t.Current()
@@ -1146,7 +1204,7 @@ func (a *assistantApp) emMonitorTick(now time.Time, first bool) {
 		return
 	}
 	t := a.assistant.em
-	if !t.configured() || !t.cfg.enabled() {
+	if !t.available() || !t.cfg.enabled() {
 		return
 	}
 	var events []ProactiveEvent
@@ -1170,7 +1228,7 @@ func (a *assistantApp) emMonitorTick(now time.Time, first bool) {
 
 // emRefreshManual is triggered from the context menu.
 func (a *assistantApp) emRefreshManual() {
-	if a.assistant == nil || a.assistant.em == nil || !a.assistant.em.configured() {
+	if a.assistant == nil || a.assistant.em == nil || !a.assistant.em.available() {
 		return
 	}
 	a.win.Update(func() {

@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import json
-from datetime import date as date_today
+from datetime import date as date_today, datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, Query
@@ -91,3 +91,65 @@ async def ledger(user: CurrentUserDep,
     start = (page - 1) * size
     return ok({"items": rows[start:start + size], "total": total,
                "voided_excluded": voided})
+
+
+@router.get("/real-account", summary="东方财富实盘持仓快照（只读，供远程小助理）")
+async def real_account(user: CurrentUserDep) -> dict:
+    """把主机小助理 OCR 同步的实盘持仓快照整理成小助理用的结构。
+
+    数据源 data/paper_book/real_account_holdings.json 由主机端小助理在每次
+    OCR 刷新后写入；远程/Windows 客户端没有东方财富 MCP，靠这个接口拿到
+    用户真实持仓（只读）。没有文件时返回空对象，客户端自行兜底。
+    """
+    doc = _read_json(PAPER_DIR / "real_account_holdings.json")
+    if not isinstance(doc, dict) or not doc.get("holdings"):
+        return ok({})
+    cash = float(doc.get("cash_available") or 0)
+    captured = str(doc.get("captured_at") or "")
+    updated_at = ""
+    if captured:
+        try:
+            dt = datetime.fromisoformat(captured)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone(timedelta(hours=8)))
+            updated_at = dt.isoformat()
+        except ValueError:
+            updated_at = ""
+    positions = []
+    market_value = 0.0
+    total_pnl = 0.0
+    for h in doc.get("holdings") or []:
+        try:
+            qty = int(h.get("qty") or 0)
+            cost = float(h.get("cost_basis") or 0)
+            price = float(h.get("last_price") or 0)
+        except (TypeError, ValueError):
+            continue
+        if not h.get("code") or qty <= 0:
+            continue
+        pnl = (price - cost) * qty
+        mkt = price * qty
+        market_value += mkt
+        total_pnl += pnl
+        positions.append({
+            "code": str(h.get("code")),
+            "name": str(h.get("name") or ""),
+            "qty": qty,
+            "avail": qty,
+            "cost": cost,
+            "price": price,
+            "pnl": round(pnl, 2),
+            "pnl_pct": round(float(h.get("pnl_pct") or 0), 2),
+            "day_pnl": 0.0,
+            "market_value": round(mkt, 2),
+        })
+    return ok({
+        "updated_at": updated_at,
+        "total_assets": round(market_value + cash, 2),
+        "market_value": round(market_value, 2),
+        "cash": round(cash, 2),
+        "total_pnl": round(total_pnl, 2),
+        "day_pnl": 0.0,
+        "positions": positions,
+        "source": "host-ocr",
+    })

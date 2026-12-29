@@ -230,6 +230,10 @@ func (t *emTracker) syncBookToDB(book EMPositionBook) (syncResult, error) {
 // shortly after start-up, and retries failed syncs every couple of minutes
 // without waiting for the next OCR refresh.
 func (t *emTracker) ensureDBSynced(now time.Time) {
+	if t == nil || !t.configured() {
+		// Remote clients only read the host's snapshot; the host owns DB sync.
+		return
+	}
 	if t == nil || t.client == nil {
 		return
 	}
