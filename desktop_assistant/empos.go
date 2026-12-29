@@ -671,6 +671,14 @@ type emTracker struct {
 
 	seen    map[string]time.Time
 	buckets emAlertBuckets
+
+	// 做T (高抛低吸) state: config, ledger, cached plans & historical bands.
+	tMu      sync.Mutex
+	tCfg     TConfig
+	tState   TState
+	tPlans   map[string]TPlan
+	tHistDay string
+	tHist    map[string]tHistCache
 }
 
 func newEMTracker(cfg Config, mcp *mcpManager) *emTracker {
@@ -688,6 +696,7 @@ func newEMTracker(cfg Config, mcp *mcpManager) *emTracker {
 		t.live = b
 		t.hasLive = true
 	}
+	t.initT(cfg.RealT)
 	return t
 }
 
@@ -812,6 +821,22 @@ func (t *emTracker) Refresh() (EMPositionBook, []ProactiveEvent, error) {
 
 	t.mu.Lock()
 	old, hadOld := t.book, t.hasBook
+	// OCR occasionally misses the 数量 cells of a row while the code and other
+	// columns are still read (e.g. 002187 1400/1400 dropped from OCR text). Never
+	// treat such a row as sold: if the code still appears on the page, carry
+	// the previous position forward so totals and alerts stay consistent.
+	if hadOld && len(old.Positions) > 0 {
+		for _, op := range old.Positions {
+			if _, ok := findEMPos(book, op.Code); ok {
+				continue
+			}
+			if op.Code == "" || !strings.Contains(raw, op.Code) {
+				continue
+			}
+			book.Positions = append(book.Positions, op)
+			log.Printf("em OCR missed qty for %s; carried forward %d shares from previous snapshot", op.Code, op.Qty)
+		}
+	}
 	wasFailing := t.failing
 	t.book = book
 	t.hasBook = true
@@ -890,7 +915,9 @@ func (t *emTracker) CheckQuotes(now time.Time, trading bool) []ProactiveEvent {
 	if !trading {
 		return nil
 	}
-	return emQuoteAlerts(cur, qs, now, &t.buckets, t.cfg.alertPct(), t.cfg.pnlStepPct(), t.allow)
+	events := emQuoteAlerts(cur, qs, now, &t.buckets, t.cfg.alertPct(), t.cfg.pnlStepPct(), t.allow)
+	events = append(events, t.checkTAlerts(cur, qs, now)...)
+	return events
 }
 
 // noteRefreshErr logs a refresh failure at most once per 15 minutes so a closed
@@ -1074,6 +1101,7 @@ func (a *Assistant) emContext() string {
 		sb.WriteString("\n")
 	}
 	sb.WriteString("用户问「持仓 / 账户 / 仓位 / 赚了多少 / 浮盈」时默认指这个实盘账户，请优先使用本段数据或 get_em_positions / refresh_em_positions；只有用户明确说「纸面 / 模拟 / 影子」时才引用纸面策略账本。实盘口径：回到成本价（含费保本）附近减亏了结、不割肉，不套用纸面 -5% 止损。不要编造数字，不要与纸面账本混在一起。\n")
+	sb.WriteString(a.tPromptBlock())
 	return sb.String()
 }
 

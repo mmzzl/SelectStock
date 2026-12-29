@@ -156,6 +156,10 @@ func (a *Assistant) ReplyWithAction(q string, s *Snapshot) (string, *ProposedAct
 	}
 	// "更新持仓" / "东方财富实盘持仓" / "持仓监控" go straight to the
 	// EastMoney tracker (deterministic, no LLM round trip).
+	if ans, ok := a.tryTCommand(q); ok {
+		a.mem.remember(q, ans)
+		return ans, nil
+	}
 	if ans, ok := a.tryEMCommand(q); ok {
 		a.mem.remember(q, ans)
 		return ans, nil
@@ -199,7 +203,7 @@ func (a *Assistant) localReply(q string, s *Snapshot) string {
 		return a.BuildAdvice(s, code)
 	}
 	if has("能做什么", "帮助", "help", "怎么用", "功能") {
-		return "我可以帮你查：① 东方财富实盘持仓与实时浮盈（默认，说「更新持仓」会去客户端重新读一次持仓页）② 实盘异动/回本价提醒 ③ 专业分析（技术面+回本价距离）④ 纸面策略账本（要明确说「纸面」才看）⑤ 明日委托和低吸价 ⑥ 消息面与站内信 ⑦ 规则与系统状态 ⑧ 打开网页/截图；试试「现在赚了多少」或者「更新一下持仓」～"
+		return "我可以帮你查：① 东方财富实盘持仓与实时浮盈（默认，说「更新持仓」会去客户端重新读一次持仓页）② 实盘异动/回本价提醒 ③ 实盘做T：高抛低吸降成本（说「做T计划」看今日高抛/回补价，成交后回我一句登记台账）④ 专业分析（技术面+回本价距离）⑤ 纸面策略账本（要明确说「纸面」才看）⑥ 消息面与站内信 ⑦ 规则与系统状态 ⑧ 打开网页/截图；试试「做T计划」或者「现在赚了多少」～"
 	}
 	if has("时间", "几点", "日期", "今天几号") {
 		return "现在是 " + time.Now().Format("2006-01-02 15:04:05") + "，盘中我每 30 秒会刷一次数据哦。"

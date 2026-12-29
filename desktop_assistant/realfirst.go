@@ -83,6 +83,9 @@ func (a *Assistant) realOverviewLines() []string {
 		out = append(out, fmt.Sprintf("· %s%s %d股  现价 %.3f  成本 %.3f  %+.2f%%",
 			p.Code, name, p.Qty, p.Price, p.Cost, p.PnLPct))
 	}
+	if a.em != nil {
+		out = append(out, a.em.tOverviewLines(b)...)
+	}
 	return out
 }
 

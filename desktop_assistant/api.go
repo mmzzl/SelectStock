@@ -47,6 +47,9 @@ type Config struct {
 	// EMMonitor configures background monitoring of real positions in the
 	// EastMoney desktop client (nil = defaults: enabled, 5/30 min, ±3%/5pp).
 	EMMonitor *EMMonitorConfig `json:"em_monitor,omitempty"`
+	// RealT configures the read-only real-account 做T (高抛低吸) assistant.
+	// Nil = defaults (25% of available holdings per round, fee floor 5 CNY).
+	RealT *TConfig `json:"real_t,omitempty"`
 	X         int              `json:"x"`
 	Y         int              `json:"y"`
 	Expanded  bool             `json:"expanded"`

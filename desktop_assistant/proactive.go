@@ -287,7 +287,19 @@ func (e *proactiveEngine) handle(a *assistantApp, snap *Snapshot) {
 	}
 	if a.cfg.dailyOn() {
 		book, _ := a.assistant.realBook()
-		events = append(events, dailyScheduler{}.dueWithBook(time.Now(), snap, a.assistant.rules, a.assistant.mem, book)...)
+		devs := dailyScheduler{}.dueWithBook(time.Now(), snap, a.assistant.rules, a.assistant.mem, book)
+		if a.assistant.em != nil && len(devs) > 0 {
+			for i := range devs {
+				for _, suffix := range []string{"|premarket", "|open", "|midday", "|tail", "|close"} {
+					if strings.HasSuffix(devs[i].Key, suffix) {
+						if line := a.assistant.em.tBriefLine(book); line != "" {
+							devs[i].Body += line
+						}
+					}
+				}
+			}
+		}
+		events = append(events, devs...)
 	}
 	if len(events) == 0 {
 		return
