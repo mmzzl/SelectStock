@@ -191,8 +191,17 @@
         renderOrder(await API.paperBookOrder());
         await loadLedger();
       } catch (e) {
+        const hint = document.getElementById('login-hint');
+        const msg = (e && e.message) || '';
+        // 428 是密码过期，不是没登录：别用「未登录或登录已过期」误导用户
+        if (msg.includes('密码已过期') || msg.includes('修改密码')) {
+          hint.innerHTML =
+            '<p>密码已过期，请先修改密码。</p>' +
+            '<p><a class="btn" href="/#/change-password" target="_top">去修改密码</a>　' +
+            '<button class="btn" onclick="location.reload()">重试</button></p>';
+        }
         document.getElementById('app').style.display = 'none';
-        document.getElementById('login-hint').style.display = 'block';
+        hint.style.display = 'block';
       }
     }
 
