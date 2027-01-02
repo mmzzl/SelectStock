@@ -8,6 +8,11 @@
     - 买入：挂低点分布的保守分位（P25，价更优）；15 分钟超时或价格明显移动 → 撤旧挂新。
     - 卖出：按高点分布 P90/P75/P50 分三档挂限价单 + 14:57 触价兜底；止损口径不变。
 
+2027-01-02 修订（复盘 12 月后用户确认）：
+    - 重挂次数上限 max_rehangs_per_day 真正生效：should_rehang 先判次数，满 8 次冻结挂单价。
+    - 止盈分档 14:57 兜底加保本闸（require_breakeven）：现价 < 保本价 → 不卖、继续持有。
+      见 fallback_breakeven / breakeven_gate（不要另写一份公式）。
+
 ⚠️ 参数全部来自 `config/paper_book_rules.json` 的 `range_pricing`，本文件不写死
 分位数、超时分钟数、保守偏移或档位。所有估计函数为纯函数，行情/历史数据由调用方
 注入；取数函数 fetch_* 单独隔离，便于防漂移测试注入假规则/假数据。
@@ -291,6 +296,10 @@ def should_rehang(state: dict, new_price: float, now_dt: datetime,
     rh = c["buy"]["rehang"]
     if not rh.get("enabled", True):
         return False, "rehang_disabled"
+    # 2027-01-02：次数上限必须先判。旧顺序把这一条写在 timeout / repricing 两个
+    # return 之后，等于永远走不到——2026-12-30 000938 实际重挂 23 次（上限 8）。
+    if int(state.get("rehangs", 0)) >= int(rh["max_rehangs_per_day"]):
+        return False, "max_rehangs_reached"
     try:
         placed = datetime.fromisoformat(state["placed_at"])
     except (KeyError, ValueError, TypeError):
@@ -302,9 +311,39 @@ def should_rehang(state: dict, new_price: float, now_dt: datetime,
     threshold = float(rh["repricing_threshold_pct"])
     if threshold > 0 and old > 0 and abs(new_price - old) / old > threshold:
         return True, f"repriced_{abs(new_price-old)/old*100:.2f}pct"
-    if int(state.get("rehangs", 0)) >= int(rh["max_rehangs_per_day"]):
-        return False, "max_rehangs_reached"
     return False, "hold"
+
+
+def fallback_breakeven(cost_basis: float, rules: dict) -> float:
+    """止盈兜底的保本价 = cost_basis / (1 - cost.sell_total_pct)。
+
+    与 exit.sizing 的 floor（保本价）同一公式；真源 range_pricing.sell.fallback
+    .breakeven_formula。纯函数，不取行情。
+    """
+    fee = float(rules["cost"]["sell_total_pct"])
+    cb = float(cost_basis)
+    if not (0.0 <= fee < 1.0) or cb <= 0:
+        raise ValueError(f"invalid breakeven inputs: cost_basis={cost_basis} fee={fee}")
+    return cb / (1.0 - fee)
+
+
+def breakeven_gate(price: float, holding: dict, rules: dict) -> tuple[bool, str]:
+    """止盈分支保本闸：现价是否在保本价上方（真源 range_pricing.sell.fallback.require_breakeven）。
+
+    2027-01-02 用户确认：14:57 兜底时现价 < 保本价 → 撤单不卖、继续持有（交给 -5% 止损
+    与 10 日到期兜底），不再把亏损单记成「止盈」；分档触价与兜底共用这道闸。
+    require_breakeven=false 时放行。返回 (可卖, 原因)。
+    """
+    fb = cfg(rules)["sell"].get("fallback") or {}
+    if not fb.get("require_breakeven", False):
+        return True, "breakeven_gate_off"
+    cb = float(holding.get("cost_basis") or holding.get("entry") or 0)
+    if cb <= 0:
+        return True, "no_cost_basis"
+    floor = fallback_breakeven(cb, rules)
+    if float(price) + 1e-9 < floor:
+        return False, f"below_breakeven_{floor:.4f}"
+    return True, f"at_or_above_breakeven_{floor:.4f}"
 
 
 def resolve_bid_price(interval: dict, last: float, fixed_limit: float,

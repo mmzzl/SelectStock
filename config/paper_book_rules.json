@@ -186,6 +186,15 @@
         "挂单价/撤单时机不随实时价格与当日分时变化"
       ],
       "why_invalid": "用户 2026-12-16 明确要改用『根据实时价格+已有条件估算的一组概率区间』决定挂在哪、挂多少、什么时候撤，且不是随机猜。新口径见 range_pricing：分钟分时 + 历史 5m 分布估今日高低点 P10~P90，保守分位选价，15 分钟超时/价格明显移动撤旧挂新，卖出分档挂高点+兜底。历史账本、委托单、当日及之前的成交不回改；止损挂单口径不变。"
+    },
+    {
+      "version": "2026-12-16 ~ 2027-01-02 止盈分档 14:57 兜底不论盈亏一律清仓；买入重挂次数上限形同虚设",
+      "status": "SUPERSEDED / 作废",
+      "rules": [
+        "卖单分档挂单 14:57 未全部成交 → 剩余持仓按现价兜底全清，哪怕现价已跌破保本价（603882 2026-12-25 @27.70 全清 −1.25%，reason 仍写止盈）",
+        "买入动态挂单 max_rehangs_per_day=8 写在 should_rehang() 的 timeout / repricing 两个 return 之后，实际不限次数（000938 2026-12-30 重挂 23 次、23.45→24.50，成交 24.47 高于计划 23.77）"
+      ],
+      "why_invalid": "用户 2027-01-02 确认：① 14:57 兜底时低于保本价不卖、继续持有（由 −5% 止损/10 日到期兜底），保证『止盈』永远是赚钱的；② 重挂次数上限按真源执行满 8 次即冻结挂单价，回归『只低吸不追高』，代价是强势日（如 12-30 000938）买不到。历史流水 (含 603882) 不回改；见 range_pricing.sell.fallback.require_breakeven 与 range_pricing.buy.rehang.max_rehangs_note。"
     }
   ],
   "account": {
@@ -528,7 +537,10 @@
     "002727 2026-11-27 13:31 那笔 +0.15% 全清：left=0 导致 ceiling=现价、progress=1 的坍缩误判；现行 left<=0 且非封板/非fade 应继续持有（exit.sizing.collapse_hold），不得回改",
     "「卖出当日空仓、只买榜单第1名」旧口径：2026-11-27 卖出 002727 后因委托单就是持仓票、低吸价 12.99 未触及而空仓一天；现行 entry.reentry_after_sell 要求从观察池按排名接续买入，不得回退",
     "2026-12-02 603358 止损 @18.96（realized -1558.44）：旧『触价即按现价全清』的产物，当时现价正好是日内最低、低于均价 2.17%，已作废，不得据此把挂单口径改回按现价砸",
-    "run_sell_round 旧写法『stop 命中立即 execute_sell(price=现价)』：2026-12-02 起作废，止损必须先登记挂单再按挂单价/兜底成交；分批止盈仍按现价"
+    "run_sell_round 旧写法『stop 命中立即 execute_sell(price=现价)』：2026-12-02 起作废，止损必须先登记挂单再按挂单价/兜底成交；分批止盈仍按现价",
+    "2026-12-25 603882 14:57 兜底 @27.70（−1.25%）记成『止盈』的流水：旧口径产物，2027-01-02 起作废；不得据此把兜底改回低于保本价也清仓，也不要按 reason=止盈 把它算进盈利笔数",
+    "2026-12-30 000938 重挂 23 次追价成交 @24.47：max_rehangs_per_day=8 失效期间的旧实现产物；现行满 8 次冻结挂单价，不得再以『为了买进强势股』为由绕开次数上限",
+    "paper_range_pricing.should_rehang() 旧顺序（timeout/repricing 先 return、次数上限在后）：2027-01-02 已修正，上限判断必须在最前"
   ],
   "sync_checklist": [
     "config/paper_book_rules.json（本文件，唯一真源）",
@@ -593,7 +605,12 @@
     "scripts/paper_watcher.py（买入动态挂单状态机：每轮重估区间、15分钟/价格明显移动撤旧挂新；卖出分档挂单+触价兜底；止损口径不变）",
     "data/paper_book/range_order_state.json / range_sell_state.json（独立挂单状态，换日重置，绝不写账本）",
     "tests/test_paper_range_pricing.py（分时解析/历史分位/区间估计/保守分位选价/分档/重挂判定/幂等/注入假规则跟着变/账本不动）",
-    "config/inputs.conf（09:15 买入监控段注释补概率区间挂单与撤单重挂说明）"
+    "config/inputs.conf（09:15 买入监控段注释补概率区间挂单与撤单重挂说明）",
+    "scripts/paper_range_pricing.py（should_rehang 次数上限置前 + fallback_breakeven / breakeven_gate 纯函数）",
+    "scripts/paper_watcher.py（run_range_sell_ladder 止盈分支（触价+兜底）低于保本不卖；run_round 成交后写 regime 影子日志）",
+    "scripts/paper_regime.py（纯函数 evaluate_entry_regime + fetch_daily_closes；只写影子日志不拦截）",
+    "tests/test_paper_range_pricing.py（重挂上限满 8 次冻结 / 兜底低于保本不卖 / 注入假阈值）",
+    "tests/test_paper_regime.py（影子过滤纯函数：深跌/急涨命中、正常放行、样本不足放行、注入假阈值）"
   ],
   "known_issues_not_fixed": [
     "paper_watcher.py 的 in_session() 不判交易日，周末也写复盘文件（等用户点头再修）"
@@ -676,9 +693,13 @@
     {
       "date": "2026-12-16 08:10",
       "summary": "用户要摒弃固定 -2% 低吸价与卖出单点触价成交，改为『用实时价格+已有条件估算今日高/低点概率区间，再决定挂在哪/挂多少/何时撤，非随机猜』。四次确认锁定：卖出挂单为主+触价兜底、引入分钟分时数据、挂保守分位（更优价格）、15 分钟超时撤旧挂新、卖出分档挂高点+兜底。新增 range_pricing 段（腾讯 minute 分时 + Mongo 历史 5m 分位标定 + 强度因子 + 剩余时间收敛 → P10~P90；买挂低点 P25、卖挂高点 P90/P75/P50 三档），新建 scripts/paper_range_pricing.py 纯函数与挂单状态机（独立 range_*_state.json，不碰账本）；成交仍复用原撮合与落账口径。revision→2026-12-16-rangepricing。账本、历史流水、当日委托、止损口径均未改；备份 backup_20261216_080816_rangepricing/。"
+    },
+    {
+      "date": "2027-01-02 13:20",
+      "summary": "用户确认三项修订（均来自 12 月复盘）：① 修重挂次数上限失效——should_rehang() 的次数判断移到最前，满 max_rehangs_per_day=8 即冻结挂单价，不再无限追价（12-30 000938 实际重挂 23 次 23.45→24.50）；② 止盈分档 14:57 兜底加 require_breakeven：现价 < 保本价则撤单不卖、继续持有（修 12-25 603882 −1.25% 被记止盈）；③ reliability.buy_regime_filter 改影子模式（只记录不拦截）：新建 scripts/paper_regime.py 纯函数 evaluate_entry_regime，按 20日涨幅<−25% / 相对 MA20<−15% / 5日涨幅>25% 三阈值判定，成交时写 data/paper_book/regime_shadow.jsonl。revision→2027-01-02-rehangcap-noloss-shadow。账本、历史流水、当前持仓不变；备份 backup_20270102_1330/。"
     }
   ],
-  "revision": "2026-12-16-rangepricing",
+  "revision": "2027-01-02-rehangcap-noloss-shadow",
   "reliability": {
     "_authority": "可靠性/自检口径只在本段写一份；scripts/paper_book_audit.py 与 paper_notify 的版本 footer 都读本段。",
     "book_audit": {
@@ -701,9 +722,23 @@
     },
     "buy_regime_filter": {
       "enabled": false,
-      "module": "scripts/paper_reentry.py 的 regime_ok()（预留）",
-      "planned": "弱势环境（大盘跌破关键均线且个股放量下跌）时不接飞刀，暂不启用，等用户确认阈值",
-      "why_disabled": "改动会实质减少买入次数，与「提高资金周转」目标需权衡；先做成真源开关，默认关"
+      "shadow": true,
+      "mode": "shadow",
+      "module": "scripts/paper_regime.py（纯函数 evaluate_entry_regime）+ scripts/paper_watcher.py（成交时影子落盘）",
+      "shadow_log": "data/paper_book/regime_shadow.jsonl",
+      "shadow_note": "2027-01-02 用户确认：先影子跑 3~4 周，只记录『如果按阈值过滤会不会拦下这笔』，绝不拦截、不减少买入。样本只有 16 笔完整回合，阈值是数据假设不是结论。",
+      "thresholds": {
+        "ma20_days": 20,
+        "ret5_lookback": 5,
+        "ret20_lookback": 20,
+        "ret20_max_loss": -0.25,
+        "dev_ma20_min": -0.15,
+        "ret5_max_gain": 0.25
+      },
+      "rule": "以信号日收盘（= 盯盘日昨收）的日线序列算三项：① 20日涨幅 < ret20_max_loss（深跌）② 收盘相对 MA20 偏离 < dev_ma20_min（远离均线）③ 5日涨幅 > ret5_max_gain（急涨）→ 任一命中即 would_block=true，原因写进影子日志。",
+      "source": "腾讯日线 newfqkline 前复权（截止 signal_day，不用未来数据）；取不到数据时记 data_error，不判拦截、不阻断交易",
+      "why_shadow": "2026-12 亏的 4 笔止损有 3 笔是 20 日深跌股（603358 -39.8%、600715 -41.4%、002506 -19.8%），另 1 笔 002265 是 5 日涨 33% 后跌停；粗算加过滤全期 16 笔会剔 6 笔、已实现 +3396 → +11150，但样本小且被剔的 603110 是盈利单，过拟合风险高。先攒影子样本再定阈值/是否启用。",
+      "reentry_stub": "scripts/paper_reentry.py 的 regime_ok() 仍保留默认关闭的空壳，不等同于本影子评估；启用拦截时再把它接到 evaluate_entry_regime。"
     }
   },
   "range_pricing": {
@@ -766,6 +801,7 @@
         "repricing_threshold_pct": 0.004,
         "repricing_threshold_note": "新估挂单价相对当前挂单价移动超过 0.4%（向上或向下）也可提前撤旧挂新，不必等满 15 分钟。",
         "max_rehangs_per_day": 8,
+        "max_rehangs_note": "2027-01-02 修正：旧 should_rehang() 把次数判断写在 timeout / repricing 两个 return 之后，实际从未生效（12-30 000938 实际重挂 23 次、从 23.45 一路追到 24.50 成交）。现移到最前：满 8 次后挂单价冻结在最后一次重挂价，直到 14:57 未触及撤单。",
         "state_file": "data/paper_book/range_order_state.json",
         "state_file_note": "动态挂单状态独立于账本 state.json/book.jsonl，绝不写账本；只记当日 code/挂单价/挂单时间/重挂次数/预测依据。换日重置。",
         "settle_by": "14:57",
@@ -787,7 +823,10 @@
       "fallback": {
         "enabled": true,
         "after": "14:57",
-        "rule": "挂单档位到 14:57 仍未全部成交 → 剩余持仓按当轮现价兜底全清，保证当日出场、不跨日；与 stop_limit.fallback_rule 一致。",
+        "require_breakeven": true,
+        "rule": "挂单档位到 14:57 仍未全部成交 → 剩余持仓按当轮现价兜底全清，保证当日出场、不跨日。**2027-01-02 用户确认修订**：止盈分支（分档触价与 14:57 兜底共用同一道闸，见 paper_range_pricing.breakeven_gate）若现价 < 保本价（cost_basis / (1 - cost.sell_total_pct)，见 fallback_breakeven），一律不卖、继续持有，交给 −5% 止损与 10 日到期兜底，不再把亏损单记成「止盈」。",
+        "no_loss_note": "缘由 2026-12-25 603882：当日最高 28.36 刚过保本 ~28.08 触发分档挂单，三档均未触及，14:57 按 27.70 全清 −1.25% 却记 reason=止盈；后续 12-29 回到 28.56、12-31 29.50。",
+        "breakeven_formula": "cost_basis / (1 - cost.sell_total_pct)；等于 exit.sizing 的 floor，勿另写一份。",
         "touch_rule": "盘中现价触及某档挂单价即按更优现价成交该档股数（限价卖单价 <= 现价即成交），沿 execution.intraday_fill 的触价即落账。"
       },
       "stop_unchanged": "止损仍走 execution.intraday_fill.stop_limit：现价<=止损线先挂『现价×1.005』限价单、14:57 未成交按现价兜底；本段分档挂单只在『止损未触发』的止盈分支生效。",

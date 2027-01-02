@@ -185,3 +185,45 @@ def test_no_ledger_write_in_pure_functions(tmp_path, rules):
     rp.choose_bid(iv, QUOTE["price"], rules)
     rp.build_ask_ladder(iv, rules, 900, 0)
     assert (state.read_bytes(), book.read_bytes()) == before
+
+
+def test_should_rehang_cap_enforced(rules, conf):
+    """2027-01-02：重挂满 max_rehangs_per_day 次后必须冻结，超时/移动都不能再触发。"""
+    now = datetime(2026, 12, 16, 10, 0, 0)
+    cap = int(conf["buy"]["rehang"]["max_rehangs_per_day"])
+    old_placed = (now - timedelta(minutes=conf["buy"]["rehang"]["timeout_minutes"] + 5)).isoformat()
+    st = {"placed_at": old_placed, "price": 28.5, "rehangs": cap}
+    do, why = rp.should_rehang(st, 30.0, now, rules)
+    assert not do and why == "max_rehangs_reached"
+    st2 = {"placed_at": now.isoformat(), "price": 28.5, "rehangs": cap}
+    do2, why2 = rp.should_rehang(st2, 30.0, now, rules)
+    assert not do2 and why2 == "max_rehangs_reached"
+    # 注入更小的上限：第 2 次就冻结（证明读真源而不是写死 8）
+    fake = copy.deepcopy(rules)
+    fake["range_pricing"]["buy"]["rehang"]["max_rehangs_per_day"] = 2
+    do3, why3 = rp.should_rehang({"placed_at": now.isoformat(), "price": 28.5, "rehangs": 1},
+                                 30.0, now, fake)
+    assert do3 and why3.startswith("repriced")
+    do4, why4 = rp.should_rehang({"placed_at": now.isoformat(), "price": 28.5, "rehangs": 2},
+                                 30.0, now, fake)
+    assert not do4 and why4 == "max_rehangs_reached"
+
+
+def test_breakeven_gate_and_fallback_breakeven(rules):
+    """2027-01-02：止盈分支保本闸——现价 < 保本价不卖，注入假规则跟着变。"""
+    fee = rules["cost"]["sell_total_pct"]
+    cb = 28.024
+    floor = rp.fallback_breakeven(cb, rules)
+    assert floor == pytest.approx(cb / (1 - fee))
+    h = {"cost_basis": cb, "entry": 28.01}
+    ok, why = rp.breakeven_gate(27.70, h, rules)          # 603882 12-25 兜底价
+    assert not ok and why.startswith("below_breakeven")
+    ok2, _ = rp.breakeven_gate(floor + 0.01, h, rules)
+    assert ok2
+    fake = copy.deepcopy(rules)
+    fake["range_pricing"]["sell"]["fallback"]["require_breakeven"] = False
+    assert rp.breakeven_gate(27.70, h, fake)[0] is True
+    fake2 = copy.deepcopy(rules)
+    fake2["cost"]["sell_total_pct"] = 0.01
+    assert rp.breakeven_gate(27.70, h, fake2)[1].startswith("below_breakeven")
+    assert rp.fallback_breakeven(cb, fake2) == pytest.approx(cb / 0.99)

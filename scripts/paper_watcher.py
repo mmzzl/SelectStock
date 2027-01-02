@@ -56,6 +56,12 @@
   买入也不再用固定『信号日收盘×(1-2%)』，改按低点概率区间 P25 挂单、15 分钟超时
   或价格移动超阈值撤旧挂新（状态 range_order_state.json）。止损挂单口径不变。
   概率区间口径见 config/paper_book_rules.json 的 range_pricing。
+  ⚠️ **2027-01-02 修订（复盘 12 月后用户确认）**：① 买入重挂次数上限真正生效
+  （should_rehang 先判 max_rehangs_per_day=8，满 8 次冻结挂单价，不再无限追价；
+  旧顺序把次数判断写在 timeout/repricing 之后实际从未生效）；② 止盈分支（分档触价
+  与 14:57 兜底共用）加保本闸：现价 < 保本价不卖、继续持有，交给 -5% 止损/10 日到期
+  （修 2026-12-25 603882 −1.25% 被记成止盈）；③ 成交后写 regime_shadow.jsonl
+  （入场过滤影子模式，只记不拦）。账本与历史流水未动。
 
 **2026-11-10 22:40 起：本进程是唯一盘中盯盘**（主盯盘的 4 个常驻进程已停用）。
 按用户两次补充把「盯盘范围」扩开，但**下单范围没变**：
@@ -121,6 +127,7 @@ from scripts import paper_execution as execution            # noqa: E402  撮合
 from scripts import paper_exit_fill as exit_fill            # noqa: E402  共享落账纯函数
 from scripts import paper_exit_planner as planner          # noqa: E402
 from scripts import paper_range_pricing as range_pricing    # noqa: E402  概率区间动态挂单纯函数
+from scripts import paper_regime as regime                   # noqa: E402  入场环境过滤（影子模式，只记不拦）
 from scripts import paper_notify                           # noqa: E402  交易策略推送
 from scripts.paper_book import active_rules                # noqa: E402  唯一真源
 
@@ -132,6 +139,7 @@ INTRADAY = PAPER_DIR / "intraday"           # 每日盘中复盘
 EXIT_PLAN_DIR = PAPER_DIR / "exit_plans"     # 盘中减仓决策（与买入复盘分开）
 RANGE_ORDER_STATE = PAPER_DIR / "range_order_state.json"   # 概率区间买入挂单状态（独立于账本）
 RANGE_SELL_STATE = PAPER_DIR / "range_sell_state.json"     # 概率区间卖出分档状态（独立于账本）
+REGIME_SHADOW = PAPER_DIR / "regime_shadow.jsonl"          # 2027-01-02 入场过滤影子日志（只记不拦）
 
 CAPITAL = 25_000.0
 SIDE_COST = 0.0005
@@ -407,6 +415,33 @@ def mark_done(peak: dict) -> None:
     write_json(TARGET, tgt)
 
 
+def _log_regime_shadow(order: dict, rules: dict) -> dict | None:
+    """2027-01-02：入场过滤影子记录（reliability.buy_regime_filter，只记不拦）。
+
+    成交时评估一次「按真源阈值会不会拦下这笔」，追加写 regime_shadow.jsonl；
+    不改订单、不改账本、不阻断交易，任何异常只打印不抛。样本攒够再决定是否启用。
+    """
+    try:
+        cfg = (rules.get("reliability") or {}).get("buy_regime_filter") or {}
+        if not (cfg.get("shadow") or cfg.get("mode") == "shadow"):
+            return None
+        code = str(order.get("code") or "")
+        sig = str(order.get("signal_day") or "")
+        ev = regime.evaluate_entry_regime(regime.fetch_daily_closes(code, sig, rules), rules)
+        rec = {"date": today(), "code": code, "signal_day": sig,
+               "would_block": ev["would_block"], "reasons": ev["reasons"],
+               "metrics": ev["metrics"], "n_closes": ev["n_closes"],
+               "enough_history": ev["enough_history"], "thresholds": ev["thresholds"],
+               "rule_version": rules.get("revision") or rules.get("version"), "ts": now()}
+        REGIME_SHADOW.parent.mkdir(parents=True, exist_ok=True)
+        with REGIME_SHADOW.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        return rec
+    except Exception as e:                         # 影子记录失败绝不影响成交/账本
+        print(f"[watcher] {now()} regime shadow 记录失败（忽略）：{e}")
+        return None
+
+
 def run_round(order: dict, st: dict, peak: dict, *, rules: dict | None = None,
               at: dtime | None = None) -> str:
     """跑一轮：返回 'filled' / 'wait' / 'give_up' / 'notradable'。
@@ -458,6 +493,7 @@ def run_round(order: dict, st: dict, peak: dict, *, rules: dict | None = None,
         return "give_up"
     append_book([rec])
     save_state(st)
+    _log_regime_shadow(order, r)
     peak["filled"] = True
     peak["fill_price"] = fill_px
     peak["fill_fee"] = rec["fee"]
@@ -734,6 +770,11 @@ def run_range_sell_ladder(h: dict, q: dict, quote: dict, price: float,
     except Exception:
         fallback = at >= dtime(14, 57)
 
+    # 2027-01-02：止盈分支加保本闸（真源 range_pricing.sell.fallback.require_breakeven）。
+    # 现价 < 保本价 → 分档触价与 14:57 兜底都不卖、继续持有（交给 -5% 止损 / 10 日
+    # 到期兜底），不再把亏损单记成「止盈」（2026-12-25 603882 @27.70 -1.25% 的教训）。
+    gate_ok, gate_why = range_pricing.breakeven_gate(price, h, rules)
+
     cfg_fill = rules["execution"]["intraday_fill"]
     if not cfg_fill.get("enabled", True):
         return {"decision_only": True, "ladder": ladder}
@@ -743,9 +784,9 @@ def run_range_sell_ladder(h: dict, q: dict, quote: dict, price: float,
         if rung.get("done"):
             continue
         target_px = float(rung["price"])
-        # 触及：现价 >= 挂单价（限价卖单可成交），或尾盘兜底
+        # 触及：现价 >= 挂单价（限价卖单可成交），或尾盘兜底；两者都要过保本闸
         hit = price >= target_px - execution.EPS
-        if not (hit or fallback):
+        if not (hit or fallback) or not gate_ok:
             continue
         # 本次应卖 = 累计目标 - 已卖，按整手
         cum_target = int(orig_qty * float(rung["target_cum_ratio"]))
@@ -781,6 +822,21 @@ def run_range_sell_ladder(h: dict, q: dict, quote: dict, price: float,
         }, rules=rules, dedupe_key=f"{day}:{code}:ladder:{rung['rung']}")
         if not st.get("holding") or int(h.get("qty") or 0) <= 0:
             break
+
+    if not gate_ok and not fills:
+        state["ladder"] = ladder
+        state["updated_at"] = now()
+        state["breakeven_blocked"] = {"at": now(), "price": price, "why": gate_why,
+                                      "fallback": fallback}
+        if not state.get("breakeven_blocked_notified"):
+            print(f"[watcher] {now()} {code} 止盈分支被保本闸拦下："
+                  f"现价 {price:.2f}（{gate_why}），不卖、继续持有")
+            state["breakeven_blocked_notified"] = True
+        write_json(RANGE_SELL_STATE, state)
+        return {"sell_ladder": True, "fills": [], "fallback": fallback,
+                "blocked_below_breakeven": True, "why": gate_why,
+                "price": price,
+                "remaining": int((st.get("holding") or {}).get("qty") or 0)}
 
     state["ladder"] = ladder
     state["updated_at"] = now()
